@@ -1,0 +1,28 @@
+services:
+  film-auditor:
+    build: .
+    container_name: film-auditor
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      FILM_ROOT: "/film"
+      CATALOG_DIR: "/catalogs"
+      CACHE_DIR: "/cache"
+      PATH_ANCHOR: "${PATH_ANCHOR:-YMP 2026/FILM/}"
+      THUMB_SIZE: "${THUMB_SIZE:-400}"
+      SCAN_ON_STARTUP: "${SCAN_ON_STARTUP:-true}"
+      TZ: "${TZ:-America/Los_Angeles}"
+    volumes:
+      # MergerFS film archive (mounted read-only so scans are never altered)
+      - "${FILM_HOST_PATH:-/srv/mergerfs/YOUR_POOL/YMP/BACKUPS/YMP 2026/FILM}:/film:ro"
+      # Synced copies of Lightroom Classic .lrcat files (read-only)
+      - "${CATALOG_HOST_PATH:-/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/catalogs}:/catalogs:ro"
+      # Persistent SSD cache for thumbnails and SQLite index DB
+      - "${CACHE_HOST_PATH:-/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/cache}:/cache"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

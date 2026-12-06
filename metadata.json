@@ -1,0 +1,6 @@
+{
+  "name": "Film Auditor",
+  "description": "Docker Compose codebase, OMV volume configurator, Lightroom path audit tester, and contact-sheet UI preview for film scan archives.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

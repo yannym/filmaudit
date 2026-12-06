@@ -1,0 +1,1463 @@
+import { useEffect, useMemo, useState } from 'react';
+import JSZip from 'jszip';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Film,
+  FolderOpen,
+  Info,
+  Moon,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react';
+
+import composeRaw from '../film-auditor/docker-compose.yml?raw';
+import envExampleRaw from '../film-auditor/.env.example?raw';
+import gitignoreRaw from '../film-auditor/.gitignore?raw';
+import dockerfileRaw from '../film-auditor/Dockerfile?raw';
+import requirementsRaw from '../film-auditor/requirements.txt?raw';
+import appPyRaw from '../film-auditor/app.py?raw';
+import auditCliPyRaw from '../film-auditor/audit_cli.py?raw';
+import webUiHtmlRaw from '../film-auditor/index.html?raw';
+import readmeRaw from '../film-auditor/README.md?raw';
+
+type LrStatus = 'exported' | 'imported' | 'unimported';
+type FilterMode = 'all' | 'unimported' | 'imported' | 'exported' | 'zip';
+type SourceFileKey =
+  | 'docker-compose.yml'
+  | '.env'
+  | '.env.example'
+  | '.gitignore'
+  | 'Dockerfile'
+  | 'requirements.txt'
+  | 'app.py'
+  | 'audit_cli.py'
+  | 'index.html'
+  | 'README.md';
+
+interface PreviewFrame {
+  id: string;
+  rollName: string;
+  filename: string;
+  relPath: string;
+  ext: string;
+  sizeMb: string;
+  inZip: boolean;
+  zipArchive?: string;
+  lrStatus: LrStatus;
+  lrCatalog: string;
+  exportCount: number;
+  imageUrl: string;
+  stockNote: string;
+}
+
+interface ComposeConfig {
+  filmHostPath: string;
+  catalogHostPath: string;
+  cacheHostPath: string;
+  pathAnchor: string;
+  port: string;
+  thumbSize: string;
+  scanOnStartup: boolean;
+  timezone: string;
+}
+
+interface SetupWarning {
+  slide: number;
+  severity: 'error' | 'warn';
+  message: string;
+}
+
+interface ChangelogEntry {
+  version: string;
+  date: string;
+  notes: string[];
+}
+
+const CHANGELOG_ENTRIES: ChangelogEntry[] = [
+  {
+    version: 'v1.3',
+    date: '2026-12-06',
+    notes: [
+      'Parameterized docker-compose.yml with .env overrides and .gitignore so OMV NAS git pulls stay conflict-free.',
+      'Added GitHub (github.com/yannym/filmaudit) publish and NAS clone/rebuild instructions to setup slides.',
+    ],
+  },
+  {
+    version: 'v1.2',
+    date: '2026-12-06',
+    notes: [
+      'Elevated film contact-sheet previews as the primary workspace with smaller, quieter typography.',
+      'Moved Docker & OMV installation instructions into first-open setup slides with live path/mount validation warnings.',
+      'Added Redo Setup modal access, darkroom dark mode toggle, and changelog viewer.',
+    ],
+  },
+  {
+    version: 'v1.1',
+    date: '2026-12-06',
+    notes: [
+      'Added interactive Lightroom path normalizer and zip archive member matching.',
+      'Added configurable OMV Docker Compose builder and one-click ZIP bundle export.',
+    ],
+  },
+  {
+    version: 'v1.0',
+    date: '2026-12-06',
+    notes: [
+      'Initial FastAPI + SQLite cache backend, standalone CLI auditor, and single-file Alpine.js gallery.',
+    ],
+  },
+];
+
+const PREVIEW_FRAMES: PreviewFrame[] = [
+  {
+    id: 'kyoto-01',
+    rollName: '2026-03_Kyoto_Portra400',
+    filename: 'R01_004_Pontocho.dng',
+    relPath: '2026-03_Kyoto_Portra400/R01_004_Pontocho.dng',
+    ext: '.DNG',
+    sizeMb: '42.8 MB',
+    inZip: false,
+    lrStatus: 'exported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 2,
+    imageUrl: '/src/assets/images/film_kyoto_alley_1796586864412.jpg',
+    stockNote: 'Portra 400 · 35mm',
+  },
+  {
+    id: 'kyoto-02',
+    rollName: '2026-03_Kyoto_Portra400',
+    filename: 'R01_011_Kamikita_Platform.dng',
+    relPath: '2026-03_Kyoto_Portra400/R01_011_Kamikita_Platform.dng',
+    ext: '.DNG',
+    sizeMb: '43.2 MB',
+    inZip: false,
+    lrStatus: 'exported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 1,
+    imageUrl: '/src/assets/images/film_train_station_1796587295679.jpg',
+    stockNote: 'Portra 400 · 35mm',
+  },
+  {
+    id: 'kyoto-03',
+    rollName: '2026-03_Kyoto_Portra400',
+    filename: 'R01_019_Kissa_Dusk.dng',
+    relPath: '2026-03_Kyoto_Portra400/Kyoto_Night_Scans.zip!R01_019_Kissa_Dusk.dng',
+    ext: '.DNG',
+    sizeMb: '44.1 MB',
+    inZip: true,
+    zipArchive: 'Kyoto_Night_Scans.zip',
+    lrStatus: 'imported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 0,
+    imageUrl: '/src/assets/images/film_cafe_window_1796586865382.jpg',
+    stockNote: 'CineStill 800T · 35mm',
+  },
+  {
+    id: 'coast-01',
+    rollName: '2026-02_PacificCoast_HP5',
+    filename: 'HP5_014_Crosswalk_Rain.dng',
+    relPath: '2026-02_PacificCoast_HP5/HP5_014_Crosswalk_Rain.dng',
+    ext: '.DNG',
+    sizeMb: '39.6 MB',
+    inZip: false,
+    lrStatus: 'imported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 0,
+    imageUrl: '/src/assets/images/film_street_trix_1796587296409.jpg',
+    stockNote: 'Tri-X 400 · 35mm',
+  },
+  {
+    id: 'coast-02',
+    rollName: '2026-02_PacificCoast_HP5',
+    filename: 'HP5_022_Bandon_Mist.tif',
+    relPath: '2026-02_PacificCoast_HP5/HP5_022_Bandon_Mist.tif',
+    ext: '.TIF',
+    sizeMb: '118.4 MB',
+    inZip: false,
+    lrStatus: 'unimported',
+    lrCatalog: '',
+    exportCount: 0,
+    imageUrl: '/src/assets/images/film_coast_fog_1796586864393.jpg',
+    stockNote: 'HP5 Plus · 35mm',
+  },
+  {
+    id: 'coast-03',
+    rollName: '2026-02_PacificCoast_HP5',
+    filename: '120_004_Hoh_Pines.tif',
+    relPath: '2026-02_PacificCoast_HP5/Lab_120_Scans.zip!120_004_Hoh_Pines.tif',
+    ext: '.TIF',
+    sizeMb: '158.9 MB',
+    inZip: true,
+    zipArchive: 'Lab_120_Scans.zip',
+    lrStatus: 'exported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 3,
+    imageUrl: '/src/assets/images/film_pine_mist_1796587296798.jpg',
+    stockNote: 'Pro 400H · 120',
+  },
+  {
+    id: 'studio-01',
+    rollName: '2026-01_Southwest_Ektar',
+    filename: 'EK100_009_Oasis_Motel.dng',
+    relPath: '2026-01_Southwest_Ektar/EK100_009_Oasis_Motel.dng',
+    ext: '.DNG',
+    sizeMb: '41.5 MB',
+    inZip: false,
+    lrStatus: 'exported',
+    lrCatalog: 'YMP_2026_Master.lrcat',
+    exportCount: 1,
+    imageUrl: '/src/assets/images/film_desert_motel_1796587295641.jpg',
+    stockNote: 'Ektar 100 · 35mm',
+  },
+  {
+    id: 'studio-02',
+    rollName: '2026-01_Southwest_Ektar',
+    filename: '120_007_Ceramics.tif',
+    relPath: '2026-01_Southwest_Ektar/Lab_Delivery_120.zip!120_007_Ceramics.tif',
+    ext: '.TIF',
+    sizeMb: '164.0 MB',
+    inZip: true,
+    zipArchive: 'Lab_Delivery_120.zip',
+    lrStatus: 'unimported',
+    lrCatalog: '',
+    exportCount: 0,
+    imageUrl: '/src/assets/images/film_studio_still_1796586866682.jpg',
+    stockNote: 'Gold 200 · 120',
+  },
+];
+
+const DEFAULT_CONFIG: ComposeConfig = {
+  filmHostPath: '/srv/mergerfs/Pool01/YMP/BACKUPS/YMP 2026/FILM',
+  catalogHostPath: '/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/catalogs',
+  cacheHostPath: '/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/cache',
+  pathAnchor: 'YMP 2026/FILM/',
+  port: '8080',
+  thumbSize: '400',
+  scanOnStartup: true,
+  timezone: 'America/Los_Angeles',
+};
+
+function normalizePathClient(rawPath: string, anchor: string): string {
+  const clean = rawPath.replace(/\\/g, '/').trim();
+  const cleanAnchor = anchor.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
+  if (cleanAnchor) {
+    const idx = clean.toLowerCase().indexOf(cleanAnchor.toLowerCase());
+    if (idx !== -1) {
+      return clean.slice(idx + cleanAnchor.length).replace(/^\/+/, '').toLowerCase();
+    }
+  }
+  return clean.replace(/^\/+/, '').toLowerCase();
+}
+
+function normalizeNasPathClient(nasPath: string, anchor: string): string {
+  const clean = nasPath.replace(/\\/g, '/').trim();
+  if (clean.includes('!')) {
+    const [zipPart, memberPart] = clean.split('!');
+    const zipFolder = zipPart.split('/').slice(0, -1).join('/');
+    const memberName = memberPart.split('/').pop() || memberPart;
+    const reconstructed = zipFolder ? `${zipFolder}/${memberName}` : memberName;
+    return normalizePathClient(reconstructed, anchor).replace(/^film\//, '');
+  }
+  return normalizePathClient(clean, anchor).replace(/^film\//, '');
+}
+
+function statusLabel(status: LrStatus): string {
+  if (status === 'exported') return 'Exported';
+  if (status === 'imported') return 'Imported';
+  return 'Unimported';
+}
+
+function statusTextClass(status: LrStatus): string {
+  if (status === 'exported') return 'text-[#15803D] dark:text-[#4ADE80]';
+  if (status === 'imported') return 'text-[#B45309] dark:text-[#FBBF24]';
+  return 'text-[#B91C1C] dark:text-[#F87171] font-medium';
+}
+
+export default function App() {
+  const [config, setConfig] = useState<ComposeConfig>(() => {
+    try {
+      const saved = localStorage.getItem('film_auditor_config');
+      return saved ? { ...DEFAULT_CONFIG, ...JSON.parse(saved) } : DEFAULT_CONFIG;
+    } catch {
+      return DEFAULT_CONFIG;
+    }
+  });
+
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('film_auditor_dark') === 'true';
+  });
+
+  // First-open Setup Slides state
+  const [showSetup, setShowSetup] = useState<boolean>(() => {
+    return localStorage.getItem('film_auditor_setup_done') !== 'true';
+  });
+  const [setupSlide, setSetupSlide] = useState<number>(0);
+  const [showChangelog, setShowChangelog] = useState<boolean>(false);
+
+  // Gallery state
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [selectedRoll, setSelectedRoll] = useState<string>('all');
+  const [searchTerm, setSearchTerm] = useState<string>('');
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+
+  // Path Tester state inside Setup Slide 2
+  const [lrPathInput, setLrPathInput] = useState<string>(
+    '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+  );
+  const [nasPathInput, setNasPathInput] = useState<string>(
+    '/film/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+  );
+
+  // Source Explorer state inside Setup Slide 4
+  const [activeFile, setActiveFile] = useState<SourceFileKey>('docker-compose.yml');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('film_auditor_dark', String(darkMode));
+  }, [darkMode]);
+
+  useEffect(() => {
+    localStorage.setItem('film_auditor_config', JSON.stringify(config));
+  }, [config]);
+
+  const normalizedLr = useMemo(
+    () => normalizePathClient(lrPathInput, config.pathAnchor),
+    [lrPathInput, config.pathAnchor]
+  );
+  const normalizedNas = useMemo(
+    () => normalizeNasPathClient(nasPathInput, config.pathAnchor),
+    [nasPathInput, config.pathAnchor]
+  );
+  const pathsMatch = normalizedLr.length > 0 && normalizedLr === normalizedNas;
+
+  // Live validation checks for Setup Slides
+  const setupWarnings = useMemo<SetupWarning[]>(() => {
+    const warnings: SetupWarning[] = [];
+    const film = config.filmHostPath.trim();
+    const cats = config.catalogHostPath.trim();
+    const cache = config.cacheHostPath.trim();
+    const anchor = config.pathAnchor.trim();
+    const portNum = Number(config.port);
+    const thumbNum = Number(config.thumbSize);
+
+    // Slide 0: NAS Volume Mounts
+    if (!film) {
+      warnings.push({
+        slide: 0,
+        severity: 'error',
+        message: 'Film directory path is empty.',
+      });
+    } else if (
+      film.startsWith('/Volumes/') ||
+      film.startsWith('smb://') ||
+      film.startsWith('\\\\')
+    ) {
+      warnings.push({
+        slide: 0,
+        severity: 'error',
+        message:
+          'Film path looks like a macOS/SMB client path. Use the local OMV path (e.g. /srv/mergerfs/...).',
+      });
+    }
+
+    if (!cats) {
+      warnings.push({
+        slide: 0,
+        severity: 'error',
+        message: 'Catalogs directory is empty. Point it to a folder of synced .lrcat copies.',
+      });
+    } else if (cats.includes('YOUR-SSD')) {
+      warnings.push({
+        slide: 0,
+        severity: 'warn',
+        message:
+          'Catalogs path still contains placeholder UUID (YOUR-SSD). Replace with your OMV SSD disk UUID.',
+      });
+    }
+
+    if (!cache) {
+      warnings.push({
+        slide: 0,
+        severity: 'error',
+        message: 'Cache directory path is empty.',
+      });
+    } else {
+      if (cache.includes('YOUR-SSD')) {
+        warnings.push({
+          slide: 0,
+          severity: 'warn',
+          message:
+            'Cache path still contains placeholder UUID (YOUR-SSD). Replace with your OMV SSD disk UUID.',
+        });
+      }
+      if (cache.startsWith('/srv/mergerfs/')) {
+        warnings.push({
+          slide: 0,
+          severity: 'warn',
+          message:
+            'Cache sits on mergerfs. Move /cache to a local SSD disk for fast SQLite WAL and thumbnail reads.',
+        });
+      }
+      if (film && cache === film) {
+        warnings.push({
+          slide: 0,
+          severity: 'error',
+          message: 'Cache directory cannot be the same as the read-only Film directory.',
+        });
+      }
+    }
+
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      warnings.push({
+        slide: 0,
+        severity: 'error',
+        message: 'Web UI port must be a valid port number (1–65535).',
+      });
+    }
+    if (!Number.isInteger(thumbNum) || thumbNum < 100 || thumbNum > 2000) {
+      warnings.push({
+        slide: 0,
+        severity: 'warn',
+        message: 'Thumbnail size should be between 100 and 2000 px (400 recommended).',
+      });
+    }
+
+    // Slide 1: Path Anchor & Lightroom Match
+    if (!anchor) {
+      warnings.push({
+        slide: 1,
+        severity: 'warn',
+        message:
+          'Shared Path Anchor is blank. Without an anchor, Mac /Volumes/... paths may not match /film/... paths.',
+      });
+    } else if (
+      lrPathInput.trim() &&
+      !lrPathInput.replace(/\\/g, '/').toLowerCase().includes(anchor.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '').toLowerCase())
+    ) {
+      warnings.push({
+        slide: 1,
+        severity: 'warn',
+        message: `Path Anchor "${anchor}" was not found in the sample Lightroom path.`,
+      });
+    }
+
+    if (!pathsMatch) {
+      warnings.push({
+        slide: 1,
+        severity: 'error',
+        message: 'Test paths do not match after normalization — frames would appear Unimported.',
+      });
+    }
+
+    return warnings;
+  }, [config, lrPathInput, pathsMatch]);
+
+  const activeSlideWarnings = useMemo(
+    () => setupWarnings.filter((w) => w.slide === setupSlide),
+    [setupWarnings, setupSlide]
+  );
+
+  const generatedEnvFile = useMemo(() => {
+    const safePort = /^\d+$/.test(config.port.trim()) ? config.port.trim() : '8080';
+    const safeThumb = /^\d+$/.test(config.thumbSize.trim()) ? config.thumbSize.trim() : '400';
+    return `FILM_HOST_PATH=${config.filmHostPath}
+CATALOG_HOST_PATH=${config.catalogHostPath}
+CACHE_HOST_PATH=${config.cacheHostPath}
+HOST_PORT=${safePort}
+PATH_ANCHOR=${config.pathAnchor}
+THUMB_SIZE=${safeThumb}
+SCAN_ON_STARTUP=${config.scanOnStartup ? 'true' : 'false'}
+TZ=${config.timezone}
+`;
+  }, [config]);
+
+  const sourceFiles: Record<SourceFileKey, { content: string; description: string }> = useMemo(
+    () => ({
+      'docker-compose.yml': {
+        content: composeRaw,
+        description: 'OMV Docker Compose service definition (reads .env)',
+      },
+      '.env': {
+        content: generatedEnvFile,
+        description: 'Your configured NAS paths (kept local on OMV, gitignored)',
+      },
+      '.env.example': {
+        content: envExampleRaw,
+        description: 'Template environment file committed to GitHub',
+      },
+      '.gitignore': {
+        content: gitignoreRaw,
+        description: 'Keeps .env, cache/, and catalogs/ out of git commits',
+      },
+      Dockerfile: {
+        content: dockerfileRaw,
+        description: 'Python 3.12 + exiftool + rawpy container',
+      },
+      'requirements.txt': {
+        content: requirementsRaw,
+        description: 'FastAPI, Uvicorn, Pillow, rawpy',
+      },
+      'app.py': {
+        content: appPyRaw,
+        description: 'FastAPI API + SQLite index + .lrcat + zip scanner',
+      },
+      'audit_cli.py': {
+        content: auditCliPyRaw,
+        description: 'Standalone CLI gap reporter',
+      },
+      'index.html': {
+        content: webUiHtmlRaw,
+        description: 'Alpine.js + Tailwind contact-sheet UI',
+      },
+      'README.md': {
+        content: readmeRaw,
+        description: 'GitHub push & OMV NAS clone guide',
+      },
+    }),
+    [generatedEnvFile]
+  );
+
+  const rollStats = useMemo(() => {
+    const names = Array.from(new Set(PREVIEW_FRAMES.map((f) => f.rollName)));
+    return names.map((name) => {
+      const items = PREVIEW_FRAMES.filter((f) => f.rollName === name);
+      return {
+        name,
+        total: items.length,
+        exported: items.filter((f) => f.lrStatus === 'exported').length,
+        imported: items.filter((f) => f.lrStatus === 'imported').length,
+        unimported: items.filter((f) => f.lrStatus === 'unimported').length,
+        inZip: items.filter((f) => f.inZip).length,
+      };
+    });
+  }, []);
+
+  const aggregateStats = useMemo(() => {
+    return {
+      total: PREVIEW_FRAMES.length,
+      exported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'exported').length,
+      imported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'imported').length,
+      unimported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'unimported').length,
+      inZip: PREVIEW_FRAMES.filter((f) => f.inZip).length,
+    };
+  }, []);
+
+  const filteredFrames = useMemo(() => {
+    return PREVIEW_FRAMES.filter((frame) => {
+      if (selectedRoll !== 'all' && frame.rollName !== selectedRoll) return false;
+      if (filterMode === 'unimported' && frame.lrStatus !== 'unimported') return false;
+      if (filterMode === 'imported' && frame.lrStatus !== 'imported') return false;
+      if (filterMode === 'exported' && frame.lrStatus !== 'exported') return false;
+      if (filterMode === 'zip' && !frame.inZip) return false;
+      if (searchTerm.trim()) {
+        const q = searchTerm.trim().toLowerCase();
+        return (
+          frame.filename.toLowerCase().includes(q) ||
+          frame.rollName.toLowerCase().includes(q) ||
+          frame.stockNote.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [filterMode, selectedRoll, searchTerm]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (lightboxIdx !== null) {
+          setLightboxIdx(null);
+        } else if (showChangelog) {
+          setShowChangelog(false);
+        } else if (showSetup) {
+          completeSetup();
+        }
+      }
+      if (lightboxIdx !== null) {
+        if (e.key === 'ArrowRight') {
+          setLightboxIdx((prev) =>
+            prev !== null && prev < filteredFrames.length - 1 ? prev + 1 : prev
+          );
+        }
+        if (e.key === 'ArrowLeft') {
+          setLightboxIdx((prev) => (prev !== null && prev > 0 ? prev - 1 : prev));
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxIdx, showChangelog, showSetup, filteredFrames.length]);
+
+  function completeSetup() {
+    localStorage.setItem('film_auditor_setup_done', 'true');
+    setShowSetup(false);
+  }
+
+  function openSetup() {
+    setSetupSlide(0);
+    setShowSetup(true);
+  }
+
+  async function handleCopy(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  }
+
+  function handleDownloadSingle(filename: SourceFileKey) {
+    const blob = new Blob([sourceFiles[filename].content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleDownloadBundle() {
+    setIsDownloadingZip(true);
+    try {
+      const zip = new JSZip();
+      const folder = zip.folder('film-auditor');
+      if (!folder) return;
+      (Object.keys(sourceFiles) as SourceFileKey[]).forEach((fname) => {
+        folder.file(fname, sourceFiles[fname].content);
+      });
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'film-auditor-docker.zip';
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setIsDownloadingZip(false);
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F6F6F4] dark:bg-[#0D0D0C] text-[#181816] dark:text-[#ECECE8] transition-colors duration-150">
+      {/* Compact 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#F6F6F4]/95 dark:bg-[#0D0D0C]/95 backdrop-blur border-b border-[#E5E5E2] dark:border-[#242422]">
+        <div className="max-w-[1440px] mx-auto px-5 h-12 flex items-center justify-between gap-6">
+          <a
+            href="#top"
+            className="font-display font-semibold text-sm tracking-tight text-[#181816] dark:text-[#ECECE8] whitespace-nowrap shrink-0"
+          >
+            Film Auditor
+          </a>
+
+          <nav className="hidden md:flex items-center gap-5 text-xs text-[#6B6A66] dark:text-[#969590]">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'unimported', label: 'Unimported' },
+                { id: 'imported', label: 'Imported' },
+                { id: 'exported', label: 'Exported' },
+                { id: 'zip', label: 'Inside Zip' },
+              ] as { id: FilterMode; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilterMode(tab.id)}
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  filterMode === tab.id
+                    ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]'
+                    : 'hover:text-[#181816] dark:hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={openSetup}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {setupWarnings.length > 0 && (
+                <AlertTriangle
+                  className="w-3 h-3 text-[#B45309] dark:text-[#FBBF24]"
+                  aria-hidden="true"
+                />
+              )}
+              <span>Redo Setup</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadBundle}
+              disabled={isDownloadingZip}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3 h-3" aria-hidden="true" />
+              <span>{isDownloadingZip ? 'Zipping...' : 'Bundle'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDarkMode((prev) => !prev)}
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={darkMode ? 'Light mode' : 'Dark mode'}
+              className="p-1.5 border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+            >
+              {darkMode ? (
+                <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowChangelog(true)}
+              aria-label="Open changelog"
+              title="Changelog"
+              className="p-1.5 border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+            >
+              <Info className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Photo-First Contact Sheet Workspace */}
+      <main id="top" className="max-w-[1440px] mx-auto px-5 py-4">
+        {/* Quiet Sub-Toolbar: Mobile filters + tiny inline counts + compact search */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E5E5E2] dark:border-[#242422]">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
+            <span>{rollStats.length} rolls</span>
+            <span aria-hidden="true">·</span>
+            <span>{aggregateStats.total} frames</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-[#15803D] dark:text-[#4ADE80]">
+              {aggregateStats.exported} exported
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-[#B45309] dark:text-[#FBBF24]">
+              {aggregateStats.imported} imported
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-[#B91C1C] dark:text-[#F87171]">
+              {aggregateStats.unimported} unimported
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex md:hidden items-center gap-1 overflow-x-auto text-[11px]">
+              {(['all', 'unimported', 'imported', 'exported', 'zip'] as FilterMode[]).map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setFilterMode(id)}
+                  className={`px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                    filterMode === id
+                      ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
+                      : 'text-[#6B6A66] dark:text-[#969590]'
+                  }`}
+                >
+                  {id === 'zip' ? 'Zip' : id.charAt(0).toUpperCase() + id.slice(1)}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative flex-1 sm:w-56">
+              <Search
+                className="w-3.5 h-3.5 text-[#6B6A66] dark:text-[#8E8D89] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Filter rolls or files..."
+                className="w-full pl-8 pr-2.5 py-1 text-xs bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Contact Sheet Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-4">
+          <aside className="lg:col-span-3 xl:col-span-2 lg:border-r border-[#E5E5E2] dark:border-[#242422] lg:pr-4">
+            <div className="text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] mb-2">
+              Rolls
+            </div>
+            <div className="divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+              <button
+                type="button"
+                onClick={() => setSelectedRoll('all')}
+                className={`w-full text-left px-2.5 py-2 transition-colors flex items-center justify-between rounded-sm cursor-pointer ${
+                  selectedRoll === 'all'
+                    ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24]'
+                    : 'hover:bg-white/60 dark:hover:bg-[#161614]'
+                }`}
+              >
+                <span className="text-xs font-medium">All Rolls</span>
+                <span className="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">
+                  {PREVIEW_FRAMES.length}
+                </span>
+              </button>
+
+              {rollStats.map((roll) => (
+                <button
+                  key={roll.name}
+                  type="button"
+                  onClick={() => setSelectedRoll(roll.name)}
+                  className={`w-full text-left px-2.5 py-2 transition-colors block rounded-sm cursor-pointer ${
+                    selectedRoll === roll.name
+                      ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24]'
+                      : 'hover:bg-white/60 dark:hover:bg-[#161614]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium truncate">{roll.name}</span>
+                    <span className="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0">
+                      {roll.total}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
+                    <span className="text-[#15803D] dark:text-[#4ADE80]">{roll.exported}e</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#B45309] dark:text-[#FBBF24]">{roll.imported}i</span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        roll.unimported > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''
+                      }
+                    >
+                      {roll.unimported}u
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </aside>
+
+          <section className="lg:col-span-9 xl:col-span-10">
+            <div className="flex items-baseline justify-between gap-4 mb-3">
+              <h1 className="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]">
+                {selectedRoll === 'all' ? 'All Rolls' : selectedRoll}
+              </h1>
+              <span className="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono">
+                {filteredFrames.length} frames
+              </span>
+            </div>
+
+            {filteredFrames.length === 0 ? (
+              <div className="bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#242422] rounded py-16 px-6 text-center">
+                <p className="text-xs text-[#6B6A66] dark:text-[#969590]">
+                  No frames match the current filter.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterMode('all');
+                    setSelectedRoll('all');
+                    setSearchTerm('');
+                  }}
+                  className="mt-3 px-3 py-1.5 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                {filteredFrames.map((frame, idx) => (
+                  <button
+                    key={frame.id}
+                    type="button"
+                    onClick={() => setLightboxIdx(idx)}
+                    className="group text-left bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#242422] rounded overflow-hidden hover:border-[#181816] dark:hover:border-[#6B6A66] transition-colors cursor-pointer"
+                  >
+                    <div className="aspect-[3/2] bg-[#1A1A18] overflow-hidden relative">
+                      {!failedImages[frame.id] ? (
+                        <img
+                          src={frame.imageUrl}
+                          alt={`${frame.filename} (${frame.stockNote})`}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedImages((prev) => ({ ...prev, [frame.id]: true }))
+                          }
+                          className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-[#1A1A18] text-[#969590]">
+                          <Film className="w-5 h-5 text-[#D95D24]" aria-hidden="true" />
+                          <span className="font-mono text-[10px]">{frame.ext}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="px-2.5 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate">
+                          {frame.filename}
+                        </span>
+                        <span className="font-mono text-[10px] text-[#6B6A66] dark:text-[#8E8D89] shrink-0">
+                          {frame.sizeMb}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 text-[10px] mt-0.5">
+                        <span className={statusTextClass(frame.lrStatus)}>
+                          {statusLabel(frame.lrStatus)}
+                        </span>
+                        {frame.inZip && (
+                          <>
+                            <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="text-[#6B6A66] dark:text-[#969590]">Zip</span>
+                          </>
+                        )}
+                        <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-[#6B6A66] dark:text-[#969590] truncate">
+                          {frame.stockNote}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </main>
+
+      {/* First-Open / Redo Setup Slides Modal */}
+      {showSetup && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) completeSetup();
+          }}
+        >
+          <div className="max-w-3xl w-full bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#2C2C29] rounded-lg overflow-hidden shadow-xl max-h-[90vh] flex flex-col">
+            {/* Modal Header */}
+            <div className="px-5 py-3 border-b border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between gap-4 shrink-0">
+              <div className="flex items-center gap-4">
+                <span className="font-display text-xs font-semibold">
+                  OMV Docker Setup · Step {setupSlide + 1} of 4
+                </span>
+                <div className="hidden sm:flex items-center gap-1.5">
+                  {['Volumes', 'Lightroom Check', 'Deploy', 'Source Files'].map((label, i) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => setSetupSlide(i)}
+                      className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
+                        setupSlide === i
+                          ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium'
+                          : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={completeSetup}
+                className="inline-flex items-center gap-1 text-[11px] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white cursor-pointer"
+              >
+                <span>Skip to Previews</span>
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Slide Body */}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {/* Diagnostic Status Banner for Current Slide */}
+              {activeSlideWarnings.length > 0 ? (
+                <div className="space-y-1.5">
+                  {activeSlideWarnings.map((w, i) => (
+                    <div
+                      key={i}
+                      className={`flex items-start gap-2 p-2.5 rounded border text-[11px] ${
+                        w.severity === 'error'
+                          ? 'border-[#DC2626]/40 bg-[#FEE2E2]/60 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5]'
+                          : 'border-[#F59E0B]/40 bg-[#FEF3C7]/60 dark:bg-[#451A03]/40 text-[#92400E] dark:text-[#FCD34D]'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{w.message}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                setupSlide < 2 && (
+                  <div className="flex items-center gap-2 p-2.5 rounded border border-[#16A34A]/30 bg-[#DCFCE7]/50 dark:bg-[#052E16]/40 text-[#166534] dark:text-[#86EFAC] text-[11px]">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>All checks passed for this step.</span>
+                  </div>
+                )
+              )}
+
+              {/* Slide 0: Volumes & Ports */}
+              {setupSlide === 0 && (
+                <div className="space-y-3">
+                  <p className="text-[#575653] dark:text-[#969590]">
+                    Point the container to your local OMV <code className="font-mono">mergerfs</code>{' '}
+                    pool (mounted <code className="font-mono">:ro</code>) and fast SSD paths for
+                    catalog copies and cached 400px thumbnails.
+                  </p>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">
+                      MergerFS Film Archive Path (Read-Only :ro)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.filmHostPath}
+                      onChange={(e) => setConfig({ ...config, filmHostPath: e.target.value })}
+                      className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">
+                      Lightroom .lrcat Copies Directory (Read-Only :ro)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.catalogHostPath}
+                      onChange={(e) => setConfig({ ...config, catalogHostPath: e.target.value })}
+                      className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">
+                      SSD Thumbnail &amp; SQLite Cache Directory
+                    </label>
+                    <input
+                      type="text"
+                      value={config.cacheHostPath}
+                      onChange={(e) => setConfig({ ...config, cacheHostPath: e.target.value })}
+                      className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium mb-1">Web UI Port</label>
+                      <input
+                        type="text"
+                        value={config.port}
+                        onChange={(e) => setConfig({ ...config, port: e.target.value })}
+                        className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium mb-1">
+                        Thumbnail Max Edge (px)
+                      </label>
+                      <input
+                        type="text"
+                        value={config.thumbSize}
+                        onChange={(e) => setConfig({ ...config, thumbSize: e.target.value })}
+                        className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Slide 1: Lightroom Catalog Sync & Path Anchor Check */}
+              {setupSlide === 1 && (
+                <div className="space-y-3">
+                  <p className="text-[#575653] dark:text-[#969590]">
+                    Never query a live <code className="font-mono">.lrcat</code> while Lightroom is
+                    open. Sync copies to <code className="font-mono">/catalogs</code> and verify
+                    your shared path anchor below.
+                  </p>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">
+                      Shared Path Anchor (stripped from Mac &amp; NAS paths before matching)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.pathAnchor}
+                      onChange={(e) => setConfig({ ...config, pathAnchor: e.target.value })}
+                      className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-[11px] font-medium mb-1">
+                        Sample Lightroom .lrcat Path
+                      </label>
+                      <input
+                        type="text"
+                        value={lrPathInput}
+                        onChange={(e) => setLrPathInput(e.target.value)}
+                        className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                      />
+                      <div className="mt-1 text-[10px] font-mono text-[#6B6A66] dark:text-[#969590] truncate">
+                        Key: {normalizedLr}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium mb-1">
+                        Sample NAS / Zip Path
+                      </label>
+                      <input
+                        type="text"
+                        value={nasPathInput}
+                        onChange={(e) => setNasPathInput(e.target.value)}
+                        className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                      />
+                      <div className="mt-1 text-[10px] font-mono text-[#6B6A66] dark:text-[#969590] truncate">
+                        Key: {normalizedNas}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLrPathInput(
+                          '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+                        );
+                        setNasPathInput('/film/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng');
+                      }}
+                      className="px-2 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+                    >
+                      Test Mac Volume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLrPathInput(
+                          '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_019_Kissa_Dusk.dng'
+                        );
+                        setNasPathInput(
+                          '/film/2026-03_Kyoto_Portra400/Kyoto_Night_Scans.zip!R01_019_Kissa_Dusk.dng'
+                        );
+                      }}
+                      className="px-2 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+                    >
+                      Test Inside Zip
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Slide 2: GitHub + OMV NAS Docker Compose Deployment */}
+              {setupSlide === 2 && (
+                <div className="space-y-3">
+                  <p className="text-[#575653] dark:text-[#969590]">
+                    Yes — the container runs directly on your OMV NAS over local{' '}
+                    <code className="font-mono">mergerfs</code>, while your Mac browses{' '}
+                    <code className="font-mono">http://omv.local:{config.port || '8080'}</code>.
+                    Your NAS paths stay in a gitignored <code className="font-mono">.env</code> file
+                    so <code className="font-mono">git pull</code> stays conflict-free.
+                  </p>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium">
+                      1. Publish bundle to github.com/yannym/filmaudit (from Mac)
+                    </div>
+                    <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
+                      {`unzip film-auditor-docker.zip && cd film-auditor
+git init && git add . && git commit -m "Initial Film Auditor"
+git branch -M main && git remote add origin https://github.com/yannym/filmaudit.git
+git push -u origin main`}
+                    </pre>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium">
+                      2. Clone on OMV NAS, write .env, and start Docker Compose
+                    </div>
+                    <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
+                      {`git clone https://github.com/yannym/filmaudit.git && cd filmaudit
+mkdir -p catalogs cache
+# Paste your .env below into .env, then run:
+docker compose up -d --build`}
+                    </pre>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium">
+                      3. Sync .lrcat copies from Mac (and update later with git pull)
+                    </div>
+                    <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
+                      {`rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:${config.catalogHostPath}/
+# On OMV later: git pull && docker compose up -d --build`}
+                    </pre>
+                  </div>
+
+                  <div className="bg-[#141413] text-[#F4F4F1] rounded border border-[#2C2C2A] overflow-hidden">
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-[#2C2C2A]">
+                      <span className="font-mono text-[11px] text-[#A3A29E]">
+                        .env (OMV NAS local config — gitignored)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('env', generatedEnvFile)}
+                        className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-[#272725] rounded hover:bg-[#363633] cursor-pointer"
+                      >
+                        {copiedKey === 'env' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#4ADE80]" aria-hidden="true" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>Copy .env</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <pre className="p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-40">
+                      <code>{generatedEnvFile}</code>
+                    </pre>
+                  </div>
+                </div>
+              )}
+
+              {/* Slide 3: Full Source Code Files */}
+              {setupSlide === 3 && (
+                <div className="bg-[#141413] text-[#F4F4F1] rounded border border-[#2C2C2A] overflow-hidden">
+                  <div className="flex items-center gap-1 px-2.5 py-2 border-b border-[#2C2C2A] overflow-x-auto">
+                    {(Object.keys(sourceFiles) as SourceFileKey[]).map((fname) => (
+                      <button
+                        key={fname}
+                        type="button"
+                        onClick={() => setActiveFile(fname)}
+                        className={`inline-flex items-center gap-1 px-2 py-1 font-mono text-[11px] rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                          activeFile === fname
+                            ? 'bg-[#2C2C2A] text-white'
+                            : 'text-[#A3A29E] hover:text-white'
+                        }`}
+                      >
+                        <FolderOpen className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
+                        <span>{fname}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-between px-3 py-2 bg-[#1A1A18] border-b border-[#2C2C2A] text-[11px]">
+                    <span className="text-[#A3A29E] truncate">
+                      {sourceFiles[activeFile].description}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSingle(activeFile)}
+                        className="px-2 py-0.5 border border-[#3F3F3C] rounded hover:bg-[#272725] cursor-pointer"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(activeFile, sourceFiles[activeFile].content)}
+                        className="px-2 py-0.5 bg-[#2C2C2A] rounded hover:bg-[#3A3A37] cursor-pointer"
+                      >
+                        {copiedKey === activeFile ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-64">
+                    <code>{sourceFiles[activeFile].content}</code>
+                  </pre>
+                </div>
+              )}
+            </div>
+
+            {/* Slide Footer Navigation */}
+            <div className="px-5 py-3 border-t border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between gap-4 shrink-0">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadBundle}
+                  disabled={isDownloadingZip}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+                >
+                  <Download className="w-3 h-3" aria-hidden="true" />
+                  <span>Download ZIP</span>
+                </button>
+                {setupWarnings.length > 0 && (
+                  <span className="text-[11px] text-[#B45309] dark:text-[#FBBF24] font-mono">
+                    {setupWarnings.length} check{setupWarnings.length === 1 ? '' : 's'} to review
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSetupSlide((s) => Math.max(0, s - 1))}
+                  disabled={setupSlide === 0}
+                  className="px-3 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded disabled:opacity-40 cursor-pointer"
+                >
+                  Back
+                </button>
+                {setupSlide < 3 ? (
+                  <button
+                    type="button"
+                    onClick={() => setSetupSlide((s) => Math.min(3, s + 1))}
+                    className="px-3 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
+                  >
+                    Next
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={completeSetup}
+                    className="px-3 py-1 text-[11px] font-medium bg-[#D95D24] text-white rounded cursor-pointer"
+                  >
+                    Complete Setup
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Changelog Modal ("i" Icon) */}
+      {showChangelog && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowChangelog(false);
+          }}
+        >
+          <div className="max-w-md w-full bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#2C2C29] rounded-lg overflow-hidden shadow-xl">
+            <div className="px-5 py-3 border-b border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between">
+              <h2 className="font-display text-xs font-semibold">Changelog</h2>
+              <button
+                type="button"
+                onClick={() => setShowChangelog(false)}
+                className="text-[11px] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-5 space-y-4 divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+              {CHANGELOG_ENTRIES.map((entry, i) => (
+                <div key={entry.version} className={i > 0 ? 'pt-3 space-y-1.5' : 'space-y-1.5'}>
+                  <div className="flex items-center gap-2 font-mono text-[11px]">
+                    <span className={i === 0 ? 'text-[#D95D24] font-medium' : 'text-[#6B6A66] dark:text-[#969590]'}>
+                      {entry.version}
+                    </span>
+                    <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#6B6A66] dark:text-[#969590]">{entry.date}</span>
+                  </div>
+                  <ul className="space-y-1 text-xs text-[#575653] dark:text-[#C7C6C2]">
+                    {entry.notes.map((note, idx) => (
+                      <li key={idx}>{note}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Lightbox Modal */}
+      {lightboxIdx !== null && filteredFrames[lightboxIdx] && (
+        <div
+          className="fixed inset-0 z-50 bg-black/92 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLightboxIdx(null);
+          }}
+        >
+          <div className="max-w-5xl w-full bg-[#141413] text-white border border-[#2C2C2A] rounded-lg overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#2C2C2A]">
+              <span className="font-mono text-xs truncate">
+                {filteredFrames[lightboxIdx].relPath}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLightboxIdx(null)}
+                className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] cursor-pointer"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+                <span>Close</span>
+              </button>
+            </div>
+
+            <div className="bg-black flex items-center justify-center max-h-[74vh]">
+              <img
+                src={filteredFrames[lightboxIdx].imageUrl}
+                alt={filteredFrames[lightboxIdx].filename}
+                referrerPolicy="no-referrer"
+                className="max-h-[74vh] object-contain"
+              />
+            </div>
+
+            <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-[11px] text-[#C7C6C2] font-mono">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span>{statusLabel(filteredFrames[lightboxIdx].lrStatus)}</span>
+                {filteredFrames[lightboxIdx].lrCatalog && (
+                  <span>· {filteredFrames[lightboxIdx].lrCatalog}</span>
+                )}
+                {filteredFrames[lightboxIdx].inZip && (
+                  <span>· {filteredFrames[lightboxIdx].zipArchive}</span>
+                )}
+                <span>· {filteredFrames[lightboxIdx].stockNote}</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxIdx((prev) => (prev !== null && prev > 0 ? prev - 1 : prev))
+                  }
+                  disabled={lightboxIdx === 0}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3 h-3" aria-hidden="true" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxIdx((prev) =>
+                      prev !== null && prev < filteredFrames.length - 1 ? prev + 1 : prev
+                    )
+                  }
+                  disabled={lightboxIdx === filteredFrames.length - 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] disabled:opacity-40 cursor-pointer"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
