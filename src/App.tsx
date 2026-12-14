@@ -197,7 +197,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'exported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 2,
-    imageUrl: '/src/assets/images/film_kyoto_alley_1796586864412.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_kyoto_alley_1796586864412.jpg`,
     stockNote: 'Portra 400 · 35mm',
   },
   {
@@ -211,7 +211,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'exported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 1,
-    imageUrl: '/src/assets/images/film_train_station_1796587295679.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_train_station_1796587295679.jpg`,
     stockNote: 'Portra 400 · 35mm',
   },
   {
@@ -226,7 +226,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'imported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 0,
-    imageUrl: '/src/assets/images/film_cafe_window_1796586865382.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_cafe_window_1796586865382.jpg`,
     stockNote: 'CineStill 800T · 35mm',
   },
   {
@@ -240,7 +240,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'imported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 0,
-    imageUrl: '/src/assets/images/film_street_trix_1796587296409.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_street_trix_1796587296409.jpg`,
     stockNote: 'Tri-X 400 · 35mm',
   },
   {
@@ -254,7 +254,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'unimported',
     lrCatalog: '',
     exportCount: 0,
-    imageUrl: '/src/assets/images/film_coast_fog_1796586864393.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_coast_fog_1796586864393.jpg`,
     stockNote: 'HP5 Plus · 35mm',
   },
   {
@@ -269,7 +269,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'exported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 3,
-    imageUrl: '/src/assets/images/film_pine_mist_1796587296798.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_pine_mist_1796587296798.jpg`,
     stockNote: 'Pro 400H · 120',
   },
   {
@@ -283,7 +283,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'exported',
     lrCatalog: 'YMP_2026_Master.lrcat',
     exportCount: 1,
-    imageUrl: '/src/assets/images/film_desert_motel_1796587295641.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_desert_motel_1796587295641.jpg`,
     stockNote: 'Ektar 100 · 35mm',
   },
   {
@@ -298,7 +298,7 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
     lrStatus: 'unimported',
     lrCatalog: '',
     exportCount: 0,
-    imageUrl: '/src/assets/images/film_studio_still_1796586866682.jpg',
+    imageUrl: `${import.meta.env.BASE_URL}src/assets/images/film_studio_still_1796586866682.jpg`,
     stockNote: 'Gold 200 · 120',
   },
 ];
