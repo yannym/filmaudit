@@ -1627,9 +1627,13 @@ async function extractPreviewsOnDemandFromDirHandle(
   }
 
   const results: Array<{ fileId: string; jpegBytes: Uint8Array }> = [];
-  const needed = auditFiles.filter(
-    (f) => f.lrImageUuids.length > 0 || f.lrImageIds.length > 0
-  );
+  const needed = auditFiles
+    .filter((f) => f.lrImageUuids.length > 0 || f.lrImageIds.length > 0)
+    .sort((a, b) => {
+      const aGap = a.lrStatus !== 'exported' ? 0 : 1;
+      const bGap = b.lrStatus !== 'exported' ? 0 : 1;
+      return aGap - bGap;
+    });
 
   for (let i = 0; i < needed.length; i++) {
     const item = needed[i];
@@ -1680,8 +1684,16 @@ async function extractPreviewsOnDemandFromDirHandle(
 
       try {
         const f = await fileHandle.getFile();
-        const buf = await f.arrayBuffer();
-        const jpeg = extractBestBrowserJpeg(new Uint8Array(buf));
+        // Lightroom writes .lrprev pyramids smallest-to-largest; slicing the first 512 KB
+        // grabs the thumbnail/medium JPEG without reading multi-MB 1:1 previews.
+        const headLen = Math.min(f.size, 512 * 1024);
+        const headBuf = await f.slice(0, headLen).arrayBuffer();
+        let jpeg = extractBestBrowserJpeg(new Uint8Array(headBuf));
+        if (!jpeg && f.size > headLen) {
+          const fallbackLen = Math.min(f.size, 4 * 1024 * 1024);
+          const fallbackBuf = await f.slice(0, fallbackLen).arrayBuffer();
+          jpeg = extractBestBrowserJpeg(new Uint8Array(fallbackBuf));
+        }
         if (jpeg) {
           results.push({ fileId: item.id, jpegBytes: jpeg });
           break;
