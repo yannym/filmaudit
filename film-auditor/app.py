@@ -612,23 +612,39 @@ def open_lrcat_readonly(lrcat_path: Path) -> tuple[sqlite3.Connection, Path | No
         return conn, tmp_dir
 
 
-def list_uploaded_catalogs() -> list[dict[str, Any]]:
+def list_available_catalogs() -> list[dict[str, Any]]:
+    """Discover all .lrcat catalogs from both CATALOG_DIR (mounted from host) and CACHE_CATALOG_DIR (uploaded)."""
     found: list[dict[str, Any]] = []
-    if not CACHE_CATALOG_DIR.exists():
-        return found
-    for p in sorted(CACHE_CATALOG_DIR.iterdir()):
-        if not p.is_file() or is_ignored_name(p.name) or p.suffix.lower() != ".lrcat":
+    seen: set[str] = set()
+    for base_dir, source in ((CATALOG_DIR, "mounted"), (CACHE_CATALOG_DIR, "uploaded")):
+        if not base_dir.exists():
             continue
-        stat = p.stat()
-        found.append(
-            {
-                "name": p.name,
-                "source": "uploaded",
-                "size_bytes": stat.st_size,
-                "mtime": int(stat.st_mtime),
-            }
-        )
+        for p in sorted(base_dir.rglob("*.lrcat")):
+            if not p.is_file() or is_ignored_name(p.name):
+                continue
+            canonical = str(p.resolve())
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            try:
+                stat = p.stat()
+                found.append(
+                    {
+                        "name": p.name,
+                        "rel_path": str(p.relative_to(base_dir)),
+                        "source": source,
+                        "size_bytes": stat.st_size,
+                        "mtime": int(stat.st_mtime),
+                    }
+                )
+            except OSError:
+                continue
     return found
+
+
+def list_uploaded_catalogs() -> list[dict[str, Any]]:
+    """Return only user-uploaded catalogs in CACHE_CATALOG_DIR."""
+    return [c for c in list_available_catalogs() if c["source"] == "uploaded"]
 
 
 def _build_lightroom_query(conn: sqlite3.Connection) -> str:
@@ -1943,7 +1959,10 @@ def delete_uploaded_csv(filename: str) -> dict[str, Any]:
 
 @app.get("/api/catalogs")
 def get_uploaded_catalogs() -> dict[str, Any]:
-    return {"files": list_uploaded_catalogs()}
+    return {
+        "files": list_available_catalogs(),
+        "uploaded": list_uploaded_catalogs(),
+    }
 
 
 @app.post("/api/catalogs")
@@ -1962,7 +1981,8 @@ async def upload_catalog(
     return {
         "saved": safe_name,
         "size_bytes": total_bytes,
-        "files": list_uploaded_catalogs(),
+        "files": list_available_catalogs(),
+        "uploaded": list_uploaded_catalogs(),
     }
 
 
@@ -1974,7 +1994,10 @@ def delete_uploaded_catalog(filename: str) -> dict[str, Any]:
     target = CACHE_CATALOG_DIR / safe_name
     if target.exists() and target.is_file():
         target.unlink()
-    return {"files": list_uploaded_catalogs()}
+    return {
+        "files": list_available_catalogs(),
+        "uploaded": list_uploaded_catalogs(),
+    }
 
 
 def _upsert_flag_rows(
@@ -2150,6 +2173,21 @@ def get_audit_summary(
                 "SELECT filename, file_count, exported_count, mtime, error FROM catalogs ORDER BY filename"
             ).fetchall()
         ]
+        available_catalogs = list_available_catalogs()
+        # If DB scan has not populated 'catalogs' table yet, surface discovered disk catalogs
+        if not catalogs and available_catalogs:
+            catalogs = [
+                {
+                    "filename": c["name"],
+                    "file_count": 0,
+                    "exported_count": 0,
+                    "mtime": c["mtime"],
+                    "error": None,
+                    "source": c["source"],
+                    "pending_scan": True,
+                }
+                for c in available_catalogs
+            ]
         meta_row = conn.execute(
             "SELECT value FROM scan_meta WHERE key = 'csv_meta'"
         ).fetchone()
@@ -2170,7 +2208,8 @@ def get_audit_summary(
         "needs_edit_count": totals["needs_edit_count"],
         "total_bytes": totals["total_bytes"],
         "catalogs": catalogs,
-        "uploaded_catalogs": list_uploaded_catalogs(),
+        "available_catalogs": available_catalogs,
+        "uploaded_catalogs": [c for c in available_catalogs if c["source"] == "uploaded"],
         "offline_csv": get_offline_csv_list()["files"],
         "csv_meta": csv_meta,
         "thumb_size": get_active_thumb_size(),

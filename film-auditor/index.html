@@ -22,7 +22,7 @@
 <body class="bg-[#F6F6F4] dark:bg-[#0D0D0C] text-[#181816] dark:text-[#ECECE8] transition-colors duration-150"
       x-data="filmAuditor()"
       x-init="init()"
-      @keydown.window.escape="lightbox = null; showSetup = false; showChangelog = false; showScanModal = false"
+      @keydown.window.escape="lightbox = null; showSetup = false; showChangelog = false; showScanModal = false; showConfirmScanModal = false; showConfirmCancelModal = false"
       @keydown.window.arrow-right="nextFrame()"
       @keydown.window.arrow-left="prevFrame()">
 
@@ -105,6 +105,11 @@
           <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
         </label>
 
+        <label class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
+          <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : ('Upload .lrcat' + (catalogCount() ? ' (' + catalogCount() + ')' : ''))"></span>
+          <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
+        </label>
+
         <select x-model="flagFilter" @change="applyWorkspaceFilters()" aria-label="Lightroom pick/reject filter"
                 class="px-2 py-1 text-[11px] bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] rounded focus:outline-none focus:border-[#D95D24]">
           <option value="exclude_rejected">Exclude Rejected</option>
@@ -145,6 +150,64 @@
          class="mt-3 px-3 py-2 border rounded text-xs flex items-center justify-between gap-3">
       <span x-text="uploadError || uploadStatus"></span>
       <button @click="uploadStatus = ''; uploadError = ''" class="text-[11px] underline shrink-0 cursor-pointer">Dismiss</button>
+    </div>
+
+    <!-- Active Scan Status Banners (Paused, Running, or Cancelled) -->
+    <div x-cloak x-show="summary.scan.running && summary.scan.paused"
+         class="mt-3 p-3.5 rounded-lg border border-[#F59E0B]/50 bg-[#FEF3C7]/80 dark:bg-[#451A03]/50 text-[#92400E] dark:text-[#FDE68A] flex flex-wrap items-center justify-between gap-3 shadow-xs">
+      <div class="flex items-center gap-2.5">
+        <span class="w-2.5 h-2.5 rounded-full bg-[#D97706] shrink-0"></span>
+        <div class="text-xs">
+          <span class="font-semibold">Scan Paused</span>
+          <span class="text-[11px] opacity-90 ml-1.5" x-text="'Frame ' + summary.scan.processed + (summary.scan.total > 0 ? (' of ' + summary.scan.total + ' (' + scanPercent() + '%)') : '')"></span>
+          <div class="text-[11px] font-mono opacity-80 truncate max-w-md mt-0.5" x-text="summary.scan.current_file"></div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="resumeScan()" class="px-3 py-1 text-xs font-semibold bg-[#15803D] text-white rounded hover:opacity-90 cursor-pointer">
+          Resume Scan
+        </button>
+        <button @click="promptCancelScan()" class="px-3 py-1 text-xs font-medium border border-[#B45309]/50 hover:bg-[#F59E0B]/20 rounded cursor-pointer">
+          Cancel Scan
+        </button>
+      </div>
+    </div>
+
+    <div x-cloak x-show="summary.scan.phase === 'cancelled' && !summary.scan.running && showCancelledBanner"
+         class="mt-3 p-3 rounded-lg border border-[#DC2626]/40 bg-[#FEE2E2]/70 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5] flex flex-wrap items-center justify-between gap-3 shadow-xs">
+      <div class="flex items-center gap-2 text-xs">
+        <span class="font-semibold">Scan Cancelled:</span>
+        <span class="text-[11px]" x-text="'Stopped at user request. ' + (summary.total_files || 0) + ' frames remain indexed in database.'"></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="promptTriggerScan(false, true, false)" class="px-2.5 py-1 text-xs font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer">
+          Start Fresh Scan
+        </button>
+        <button @click="showCancelledBanner = false" class="text-xs underline cursor-pointer">Dismiss</button>
+      </div>
+    </div>
+
+    <div x-cloak x-show="summary.scan.running && !summary.scan.paused"
+         class="mt-3 p-3 rounded-lg border border-[#D95D24]/30 bg-[#FFF7ED] dark:bg-[#2A170B] flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs">
+      <div class="space-y-1 max-w-xl">
+        <div class="flex items-center gap-2 font-medium text-[#9A3412] dark:text-[#FDBA74]">
+          <span class="w-2 h-2 rounded-full bg-[#D95D24] animate-pulse"></span>
+          <span x-text="scanPhaseLabel()"></span>
+          <span class="font-mono text-[11px]" x-text="'(' + scanPercent() + '%)'"></span>
+        </div>
+        <div class="w-64 h-1.5 bg-[#E5E5E2] dark:bg-[#3F3F3C] rounded overflow-hidden">
+          <div class="h-full bg-[#D95D24] transition-all duration-200" :style="'width: ' + scanPercent() + '%'"></div>
+        </div>
+        <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] truncate max-w-md" x-text="summary.scan.current_file || 'Indexing...'"></div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="pauseScan()" class="px-2.5 py-1 text-xs font-medium border border-[#D8D8D4] dark:border-[#3F3F3C] bg-white dark:bg-[#161614] rounded hover:border-[#B45309] cursor-pointer">
+          Pause Scan
+        </button>
+        <button @click="promptCancelScan()" class="px-2.5 py-1 text-xs font-medium border border-[#DC2626]/50 text-[#B91C1C] dark:text-[#F87171] rounded hover:bg-[#FEE2E2]/50 dark:hover:bg-[#450A0A]/40 cursor-pointer">
+          Cancel Scan
+        </button>
+      </div>
     </div>
 
     <!-- Mobile Filter Bar -->
@@ -276,11 +339,11 @@
           <div class="border border-[#E5E5E2] dark:border-[#242422] bg-white dark:bg-[#161614] rounded-lg p-6 max-w-2xl space-y-4">
             <div class="space-y-1.5">
               <h1 class="font-display text-sm font-semibold">
-                <span x-show="!summary.scan.running">Configure Scan Filters &amp; Upload CSV Index</span>
+                <span x-show="!summary.scan.running">Initial Setup · Lightroom Catalogs, Scan Filters &amp; CSV Index</span>
                 <span x-show="summary.scan.running" x-text="scanPhaseLabel() + ' (' + scanPercent() + '%)'"></span>
               </h1>
               <p class="text-xs text-[#575653] dark:text-[#969590] leading-relaxed" x-show="!summary.scan.running">
-                Set your file extensions and folder filters below before scanning so you only index TIFF film scans (excluding camera RAW files like <code class="font-mono">.ARW</code>). Upload an Offline Files <code class="font-mono">.csv</code> export to jump straight to <code class="font-mono">FILM</code> folders, or scan without an index.
+                Verify your Lightroom catalogs and scan filters before indexing. Film Auditor defaults to <code class="font-mono">.tif / .tiff</code> scans to avoid camera RAW (<code class="font-mono">.ARW</code>) clutter. Upload an Offline Files <code class="font-mono">.csv</code> to jump directly to film folders or scan without an index.
               </p>
             </div>
 
@@ -300,17 +363,91 @@
                         class="px-3 py-1.5 text-xs font-medium bg-[#15803D] text-white rounded hover:opacity-90 cursor-pointer">
                   Resume Scan
                 </button>
-                <button @click="cancelScan()"
+                <button @click="promptCancelScan()"
                         class="px-3 py-1.5 text-xs font-medium border border-[#DC2626]/50 text-[#B91C1C] dark:text-[#F87171] rounded hover:bg-[#FEE2E2]/50 dark:hover:bg-[#450A0A]/40 cursor-pointer">
                   Cancel Scan
                 </button>
               </div>
             </div>
 
-            <!-- Pre-Scan Filter Settings (Editable before scan begins) -->
+            <!-- Step 1: Lightroom Catalogs Discovery & Direct Upload -->
             <div x-show="!summary.scan.running" class="p-3.5 rounded border border-[#E5E5E2] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] space-y-3 text-xs">
               <div class="flex items-center justify-between gap-2">
-                <span class="font-medium">Pre-Scan Extension &amp; Path Filters</span>
+                <div class="flex items-center gap-2">
+                  <span class="font-medium">1. Lightroom Catalogs (.lrcat)</span>
+                  <span class="px-1.5 py-0.5 text-[10px] font-mono rounded"
+                        :class="catalogCount() > 0 ? 'bg-[#15803D]/10 text-[#15803D] dark:text-[#4ADE80]' : 'bg-[#DC2626]/10 text-[#B91C1C] dark:text-[#F87171]'"
+                        x-text="catalogCount() + ' detected'"></span>
+                </div>
+                <label class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0">
+                  <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : 'Upload .lrcat'"></span>
+                  <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
+                </label>
+              </div>
+
+              <div x-show="catalogCount() === 0" class="p-2.5 rounded border border-[#F59E0B]/40 bg-[#FEF3C7]/60 dark:bg-[#451A03]/40 text-[#92400E] dark:text-[#FCD34D] text-[11px] space-y-1">
+                <div class="font-semibold">No .lrcat catalogs detected</div>
+                <p>Upload a <code class="font-mono">.lrcat</code> copy above or drop it below. Files mounted in <code class="font-mono">/catalogs</code> or uploaded to cache will be cross-referenced so you can see which scans are exported, imported, or unimported.</p>
+              </div>
+
+              <div x-show="catalogCount() > 0" class="space-y-1.5">
+                <div class="text-[11px] text-[#575653] dark:text-[#969590]">Discovered Catalogs:</div>
+                <div class="divide-y divide-[#E5E5E2] dark:divide-[#242422] font-mono text-[11px]">
+                  <template x-for="cat in (summary.available_catalogs || summary.catalogs || [])" :key="cat.name || cat.filename">
+                    <div class="py-1 flex items-center justify-between gap-2">
+                      <div class="flex items-center gap-2 truncate">
+                        <span class="w-1.5 h-1.5 rounded-full" :class="cat.source === 'uploaded' ? 'bg-[#D95D24]' : 'bg-[#15803D]'"></span>
+                        <span class="truncate font-medium text-[#181816] dark:text-[#ECECE8]" x-text="cat.name || cat.filename"></span>
+                        <span class="text-[10px] text-[#6B6A66] dark:text-[#969590]" x-text="'(' + (cat.size_bytes ? formatBytes(cat.size_bytes) : '') + (cat.source ? (cat.size_bytes ? ', ' : '') + cat.source : '') + ')'"></span>
+                      </div>
+                      <button x-show="cat.source === 'uploaded'" @click="deleteCatalog(cat.name || cat.filename)" class="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer shrink-0">Remove</button>
+                    </div>
+                  </template>
+                </div>
+              </div>
+
+              <!-- Drag and drop zone for .lrcat -->
+              <div @dragover.prevent="catalogDragOver = true"
+                   @dragleave.prevent="catalogDragOver = false"
+                   @drop.prevent="catalogDragOver = false; handleCatalogDrop($event)"
+                   :class="catalogDragOver ? 'border-[#D95D24] bg-[#FFF7ED] dark:bg-[#2A170B]' : 'border-dashed border-[#D8D8D4] dark:border-[#2C2C29]'"
+                   class="p-2.5 rounded border text-center text-[11px] text-[#6B6A66] dark:text-[#969590] transition-colors">
+                <span>Drag &amp; drop <code class="font-mono">.lrcat</code> files here anytime (no Samba write permissions needed)</span>
+              </div>
+            </div>
+
+            <!-- Step 2: Offline Files CSV Index -->
+            <div x-show="!summary.scan.running" class="p-3.5 rounded border border-[#E5E5E2] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] space-y-3 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="font-medium">2. Offline Files Index (.csv)</span>
+                  <span class="px-1.5 py-0.5 text-[10px] font-mono rounded"
+                        :class="(summary.offline_csv || []).length > 0 ? 'bg-[#15803D]/10 text-[#15803D] dark:text-[#4ADE80]' : 'bg-[#6B6A66]/10 text-[#6B6A66]'"
+                        x-text="((summary.offline_csv || []).length) + ' uploaded'"></span>
+                </div>
+                <label class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] cursor-pointer whitespace-nowrap shrink-0">
+                  <span x-text="uploadingCsv ? ('Uploading ' + uploadPct + '%') : 'Upload .csv'"></span>
+                  <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
+                </label>
+              </div>
+
+              <div x-show="(summary.offline_csv || []).length > 0" class="space-y-1 font-mono text-[11px]">
+                <template x-for="c in summary.offline_csv" :key="c.name">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="truncate" x-text="c.name + ' (' + formatBytes(c.size_bytes) + ', ' + c.source + ')'"></span>
+                    <button x-show="c.source === 'uploaded'" @click="deleteOfflineCsv(c.name)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
+                  </div>
+                </template>
+              </div>
+              <div x-show="(summary.offline_csv || []).length === 0" class="text-[11px] text-[#6B6A66] dark:text-[#969590]">
+                Optional: accelerates scanning by targeting discovered <code class="font-mono">FILM</code> folders instead of crawling all mergerfs storage pools.
+              </div>
+            </div>
+
+            <!-- Step 3: Pre-Scan Filter Settings -->
+            <div x-show="!summary.scan.running" class="p-3.5 rounded border border-[#E5E5E2] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] space-y-3 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium">3. Scan Extension &amp; Path Filters</span>
                 <span x-show="configSavedNote" class="text-[11px] font-mono text-[#15803D] dark:text-[#4ADE80]" x-text="configSavedNote"></span>
               </div>
               <div class="space-y-1.5">
@@ -362,11 +499,11 @@
                 <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
               </label>
               <button x-show="(summary.offline_csv || []).length > 0"
-                      @click="triggerScan(false, true, false)"
+                      @click="promptTriggerScan(false, true, false)"
                       class="px-3 py-1.5 text-xs font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer">
                 Scan with Uploaded CSV
               </button>
-              <button @click="triggerScan(false, false, true)"
+              <button @click="promptTriggerScan(false, false, true)"
                       class="px-3 py-1.5 text-xs font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer">
                 Scan Without Index
               </button>
@@ -487,7 +624,7 @@
           <pre class="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:/srv/mergerfs/YMP/YMP/docker/film-auditor/catalogs/</pre>
           <div class="p-3 rounded border border-[#E5E5E2] dark:border-[#2C2C29] space-y-2">
             <div class="flex items-center justify-between gap-2">
-              <span class="font-medium">Browser Catalog Upload (<span class="font-mono" x-text="(summary.uploaded_catalogs || []).length"></span> in cache)</span>
+              <span class="font-medium">Detected Catalogs (<span class="font-mono" x-text="catalogCount()"></span> available)</span>
               <label class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0">
                 <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : 'Upload .lrcat'"></span>
                 <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
@@ -497,22 +634,29 @@
                  :class="uploadError ? 'text-[#B91C1C] dark:text-[#F87171]' : 'text-[#9A3412] dark:text-[#FDBA74]'"
                  class="text-[11px] font-mono"
                  x-text="uploadError || uploadStatus"></div>
-            <div x-show="(summary.uploaded_catalogs || []).length > 0" class="space-y-1 font-mono text-[11px]">
-              <template x-for="cat in summary.uploaded_catalogs" :key="cat.name">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="truncate" x-text="cat.name + ' (' + formatBytes(cat.size_bytes) + ')'"></span>
-                  <button @click="deleteCatalog(cat.name)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
+            <div x-show="catalogCount() > 0" class="space-y-1 font-mono text-[11px] divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+              <template x-for="cat in (summary.available_catalogs || summary.catalogs || [])" :key="cat.name || cat.filename">
+                <div class="py-1 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 truncate">
+                    <span class="w-1.5 h-1.5 rounded-full" :class="cat.source === 'uploaded' ? 'bg-[#D95D24]' : 'bg-[#15803D]'"></span>
+                    <span class="truncate" x-text="(cat.name || cat.filename) + ' (' + (cat.size_bytes ? formatBytes(cat.size_bytes) : '') + (cat.source ? (cat.size_bytes ? ', ' : '') + cat.source : '') + ')'"></span>
+                  </div>
+                  <button x-show="cat.source === 'uploaded'" @click="deleteCatalog(cat.name || cat.filename)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
                 </div>
               </template>
             </div>
           </div>
-          <div x-show="(summary.catalogs || []).length === 0"
+          <div x-show="catalogCount() === 0"
                class="p-3 rounded border border-[#DC2626]/40 bg-[#FEE2E2]/60 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5]">
             <strong>Warning:</strong> No <code class="font-mono">.lrcat</code> files found in <code class="font-mono">/catalogs</code> or <code class="font-mono">/cache/catalogs</code>. Every frame is marked Unimported.
           </div>
-          <div x-show="(summary.catalogs || []).length > 0 && summary.total_files > 0 && summary.unimported === summary.total_files"
+          <div x-show="catalogCount() > 0 && summary.total_files > 0 && summary.unimported === summary.total_files"
                class="p-3 rounded border border-[#F59E0B]/40 bg-[#FEF3C7]/60 dark:bg-[#451A03]/40 text-[#92400E] dark:text-[#FCD34D]">
             <strong>Warning:</strong> Catalog loaded, but 0 files matched. Check <code class="font-mono">PATH_ANCHOR</code> in Compose.
+          </div>
+          <div x-show="catalogCount() > 0 && (!summary.total_files || summary.unimported !== summary.total_files)"
+               class="p-2.5 rounded border border-[#16A34A]/30 bg-[#DCFCE7]/50 dark:bg-[#052E16]/40 text-[#166534] dark:text-[#86EFAC] text-[11px]">
+            Ready: <span class="font-semibold" x-text="catalogCount()"></span> Lightroom catalog(s) ready for cross-referencing.
           </div>
         </div>
 
@@ -643,10 +787,44 @@
                     class="px-3 py-1 text-[11px] font-medium bg-[#15803D] text-white rounded hover:opacity-90 cursor-pointer">
               Resume Scan
             </button>
-            <button @click="cancelScan()"
+            <button @click="promptCancelScan()"
                     class="px-3 py-1 text-[11px] font-medium border border-[#DC2626]/50 text-[#B91C1C] dark:text-[#F87171] rounded hover:bg-[#FEE2E2]/50 dark:hover:bg-[#450A0A]/40 cursor-pointer">
               Cancel Scan
             </button>
+          </div>
+        </div>
+
+        <!-- Lightroom Catalogs Section in Scan Modal -->
+        <div class="p-3.5 rounded border border-[#E5E5E2] dark:border-[#2C2C29] space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="font-medium">Lightroom Catalogs (.lrcat)</span>
+              <span class="px-1.5 py-0.5 text-[10px] font-mono rounded"
+                    :class="catalogCount() > 0 ? 'bg-[#15803D]/10 text-[#15803D] dark:text-[#4ADE80]' : 'bg-[#DC2626]/10 text-[#B91C1C] dark:text-[#F87171]'"
+                    x-text="catalogCount() + ' loaded'"></span>
+            </div>
+            <label class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0">
+              <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : 'Upload .lrcat'"></span>
+              <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
+            </label>
+          </div>
+          <div x-show="uploadingCatalog || uploadStatus || uploadError"
+               :class="uploadError ? 'text-[#B91C1C] dark:text-[#F87171]' : 'text-[#9A3412] dark:text-[#FDBA74]'"
+               class="text-[11px] font-mono"
+               x-text="uploadError || uploadStatus"></div>
+          <div x-show="catalogCount() === 0" class="text-[11px] text-[#B91C1C] dark:text-[#F87171]">
+            No <code class="font-mono">.lrcat</code> files detected in <code class="font-mono">/catalogs</code> or cache. Frames will be marked Unimported until a catalog is uploaded.
+          </div>
+          <div x-show="catalogCount() > 0" class="space-y-1 font-mono text-[11px] divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+            <template x-for="cat in (summary.available_catalogs || summary.catalogs || [])" :key="cat.name || cat.filename">
+              <div class="py-1 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 truncate">
+                  <span class="w-1.5 h-1.5 rounded-full" :class="cat.source === 'uploaded' ? 'bg-[#D95D24]' : 'bg-[#15803D]'"></span>
+                  <span class="truncate" x-text="(cat.name || cat.filename) + ' (' + (cat.size_bytes ? formatBytes(cat.size_bytes) : '') + (cat.source ? (cat.size_bytes ? ', ' : '') + cat.source : '') + ')'"></span>
+                </div>
+                <button x-show="cat.source === 'uploaded'" @click="deleteCatalog(cat.name || cat.filename)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -667,7 +845,7 @@
                       class="px-2 py-0.5 text-[11px] font-mono border rounded cursor-pointer">.dng</button>
               <button type="button" @click="toggleExtensionGroup(['.cr2', '.cr3', '.nef', '.arw', '.raf', '.orf', '.rw2', '.pef', '.srw'])"
                       :class="hasExtGroup(['.arw']) ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] border-[#181816]' : 'border-[#D8D8D4] dark:border-[#2C2C29]'"
-                      class="px-2 py-0.5 text-[11px] font-mono border rounded cursor-pointer">RAW (.arw/.cr2/.nef/...)</button>
+                      class="px-2 py-0.5 text-[11px] font-mono border rounded cursor-pointer">RAW (.arw/.cr2/...)</button>
               <button type="button" @click="toggleExtensionGroup(['.jpg', '.jpeg'])"
                       :class="hasExtGroup(['.jpg', '.jpeg']) ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] border-[#181816]' : 'border-[#D8D8D4] dark:border-[#2C2C29]'"
                       class="px-2 py-0.5 text-[11px] font-mono border rounded cursor-pointer">.jpg / .jpeg</button>
@@ -710,12 +888,12 @@
               <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
             </label>
             <button x-show="(summary.offline_csv || []).length > 0"
-                    @click="triggerScan(false, true, false)"
+                    @click="promptTriggerScan(false, true, false)"
                     :disabled="summary.scan.running"
                     class="px-3 py-1.5 text-xs font-medium bg-[#D95D24] text-white rounded hover:opacity-90 disabled:opacity-50 cursor-pointer">
               Rescan with CSV
             </button>
-            <button @click="triggerScan(false, false, true)"
+            <button @click="promptTriggerScan(false, false, true)"
                     :disabled="summary.scan.running"
                     class="px-3 py-1.5 text-xs font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] disabled:opacity-50 cursor-pointer">
               Scan Without Index
@@ -743,6 +921,80 @@
     </div>
   </div>
 
+  <!-- Confirm Scan Modal -->
+  <div x-cloak x-show="showConfirmScanModal" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="showConfirmScanModal = false">
+    <div class="max-w-md w-full bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#2C2C29] rounded-lg shadow-xl overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between">
+        <h2 class="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]">Confirm &amp; Start Film Scan</h2>
+        <button @click="showConfirmScanModal = false" class="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer">Close</button>
+      </div>
+      <div class="p-5 space-y-3.5 text-xs">
+        <p class="text-[#575653] dark:text-[#C7C6C2] leading-relaxed">
+          The scanner will index film rolls on the NAS and match frames against your Lightroom catalogs.
+        </p>
+        <div class="p-3 rounded bg-[#FBFBF9] dark:bg-[#121210] border border-[#E5E5E2] dark:border-[#242422] space-y-2 font-mono text-[11px]">
+          <div class="flex justify-between">
+            <span class="text-[#6B6A66] dark:text-[#969590]">Extensions:</span>
+            <span class="font-semibold" x-text="(scanConfig.extensions || []).join(', ') || '.tif, .tiff'"></span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#6B6A66] dark:text-[#969590]">Folder Keyword:</span>
+            <span x-text="scanConfig.folder_keyword || 'FILM'"></span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#6B6A66] dark:text-[#969590]">Path Anchor:</span>
+            <span x-text="scanConfig.path_anchor || 'BACKUPS/'"></span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#6B6A66] dark:text-[#969590]">Lightroom Catalogs:</span>
+            <span :class="catalogCount() > 0 ? 'text-[#15803D] dark:text-[#4ADE80]' : 'text-[#DC2626]'" x-text="catalogCount() + ' catalog(s) loaded'"></span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#6B6A66] dark:text-[#969590]">Scan Index:</span>
+            <span x-text="pendingScanArgs.useCsv ? 'Accelerated by CSV' : 'Walk /film without index'"></span>
+          </div>
+        </div>
+        <div x-show="catalogCount() === 0" class="p-2.5 rounded border border-[#DC2626]/40 bg-[#FEE2E2]/60 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5] text-[11px]">
+          Notice: No Lightroom catalogs are loaded. Scans will be marked Unimported until a catalog is uploaded.
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button @click="showConfirmScanModal = false" class="px-3 py-1.5 text-xs font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] cursor-pointer">
+            Cancel
+          </button>
+          <button @click="executeScan()" class="px-3.5 py-1.5 text-xs font-medium bg-[#D95D24] text-white rounded hover:opacity-90 cursor-pointer">
+            Start Scan Now
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Cancel Modal -->
+  <div x-cloak x-show="showConfirmCancelModal" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="showConfirmCancelModal = false">
+    <div class="max-w-md w-full bg-white dark:bg-[#161614] border border-[#DC2626]/30 dark:border-[#DC2626]/40 rounded-lg shadow-xl overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between">
+        <h2 class="font-display text-sm font-semibold text-[#DC2626]">Cancel Active Scan?</h2>
+        <button @click="showConfirmCancelModal = false" class="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer">Close</button>
+      </div>
+      <div class="p-5 space-y-3.5 text-xs">
+        <p class="text-[#575653] dark:text-[#C7C6C2] leading-relaxed">
+          Are you sure you want to cancel the active scan? The indexer will stop immediately after completing the current item.
+        </p>
+        <p class="text-[11px] text-[#6B6A66] dark:text-[#969590]">
+          Any rolls and frames that have already been indexed will remain safely in your SQLite database.
+        </p>
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button @click="showConfirmCancelModal = false" class="px-3 py-1.5 text-xs font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] cursor-pointer">
+            Keep Scanning
+          </button>
+          <button @click="executeCancelScan()" class="px-3.5 py-1.5 text-xs font-medium bg-[#DC2626] text-white rounded hover:opacity-90 cursor-pointer">
+            Yes, Stop Scan
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Changelog Modal ("i" icon) -->
   <div x-cloak x-show="showChangelog" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="showChangelog = false">
     <div class="max-w-md w-full bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#2C2C29] rounded-lg overflow-hidden shadow-xl">
@@ -752,7 +1004,11 @@
       </div>
       <div class="p-5 space-y-4 text-xs divide-y divide-[#E5E5E2] dark:divide-[#242422] max-h-[75vh] overflow-y-auto">
         <div class="space-y-1">
-          <div class="font-mono text-[11px] text-[#D95D24]">v1.6 · 2026-12-14</div>
+          <div class="font-mono text-[11px] text-[#D95D24]">v1.7 · 2026-12-14</div>
+          <p class="text-[#575653] dark:text-[#C7C6C2]">Prominent .lrcat catalog upload sections on utility bar, initial start screen, and scan modal. Automatic discovery of mounted host catalogs in /catalogs on startup before first scan. Added scan confirmation prompts and visual feedback banners for paused, running, and cancelled states.</p>
+        </div>
+        <div class="pt-3 space-y-1">
+          <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">v1.6 · 2026-12-14</div>
           <p class="text-[#575653] dark:text-[#C7C6C2]">Added Pause, Resume, and Cancel scan controls, pre-scan extension/folder/anchor settings (defaulting to .tif/.tiff only to avoid .ARW camera RAWs), Lightroom Pick/Reject flag filtering, smart cross-folder matching, and JPG duplicate filtering.</p>
         </div>
         <div class="pt-3 space-y-1">
@@ -839,6 +1095,11 @@
         showSetup: false,
         setupSlide: 0,
         showScanModal: false,
+        showConfirmScanModal: false,
+        showConfirmCancelModal: false,
+        showCancelledBanner: false,
+        catalogDragOver: false,
+        pendingScanArgs: { forceThumbs: false, useCsv: true, allowNoCsv: false },
         showChangelog: false,
         darkMode: false,
         pollTimer: null,
@@ -882,6 +1143,10 @@
           if (typeof s.percent === 'number' && s.total > 0) return Math.min(100, Math.max(0, s.percent));
           if (s.total > 0) return Math.min(100, Math.round((s.processed / s.total) * 100));
           return 0;
+        },
+        catalogCount() {
+          const cats = this.summary.available_catalogs || this.summary.catalogs || [];
+          return cats.length;
         },
         scanHeaderLabel() {
           const s = this.summary.scan || {};
@@ -1061,6 +1326,7 @@
         },
         async cancelScan() {
           await fetch('/api/scan/cancel', { method: 'POST' });
+          this.showCancelledBanner = true;
           await this.loadSummary();
           await this.loadRolls();
         },
@@ -1163,29 +1429,54 @@
           await fetch('/api/offline-csv/' + encodeURIComponent(name), { method: 'DELETE' });
           await this.loadSummary();
         },
+        promptTriggerScan(forceThumbs, useCsv = true, allowNoCsv = false) {
+          this.pendingScanArgs = { forceThumbs, useCsv, allowNoCsv };
+          this.showConfirmScanModal = true;
+        },
+        async executeScan() {
+          this.showConfirmScanModal = false;
+          this.showScanModal = false;
+          this.showCancelledBanner = false;
+          await this.triggerScan(
+            this.pendingScanArgs.forceThumbs,
+            this.pendingScanArgs.useCsv,
+            this.pendingScanArgs.allowNoCsv
+          );
+        },
+        promptCancelScan() {
+          this.showConfirmCancelModal = true;
+        },
+        async executeCancelScan() {
+          this.showConfirmCancelModal = false;
+          await this.cancelScan();
+          this.showCancelledBanner = true;
+        },
+        async handleCatalogDrop(event) {
+          const files = Array.from(event.dataTransfer?.files || []).filter(f => f.name.toLowerCase().endsWith('.lrcat'));
+          if (files.length === 0) {
+            this.uploadError = 'Please drop valid .lrcat Lightroom Classic catalog files.';
+            return;
+          }
+          await this.uploadCatalogFiles(files);
+        },
         async uploadCatalog(event) {
           const files = Array.from(event.target.files || []);
           event.target.value = '';
-          if (files.length === 0) return;
+          await this.uploadCatalogFiles(files);
+        },
+        async uploadCatalogFiles(files) {
+          const valid = Array.from(files || []).filter(f => f.name.toLowerCase().endsWith('.lrcat'));
+          if (valid.length === 0) return;
           this.uploadingCatalog = true;
           this.uploadError = '';
           this.uploadPct = 0;
           try {
-            for (const file of files) {
+            for (const file of valid) {
               this.uploadStatus = `Uploading ${file.name}...`;
               await this.streamUpload('/api/catalogs?filename=' + encodeURIComponent(file.name), file);
             }
             await this.loadSummary();
-            if (!this.summary.scan.running) {
-              if ((this.summary.offline_csv || []).length > 0) {
-                this.uploadStatus = `Saved ${files.length} catalog(s) to NAS cache — rescanning with CSV index...`;
-                await this.triggerScan(false, true, false);
-              } else {
-                this.uploadStatus = `Saved ${files.length} catalog(s) to NAS cache. Upload a CSV or click "Scan Without Index" to scan.`;
-              }
-            } else {
-              this.uploadStatus = `Saved ${files.length} catalog(s) to NAS cache. Click Rescan once the active scan finishes.`;
-            }
+            this.uploadStatus = `Saved ${valid.length} catalog(s) to cache (${this.catalogCount()} available on NAS).`;
           } catch (err) {
             this.uploadError = err.message || 'Catalog upload failed';
             this.uploadStatus = '';
