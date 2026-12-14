@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   AlertTriangle,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Database,
   Download,
+  EyeOff,
   Film,
   FolderOpen,
   Info,
@@ -16,6 +19,17 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { SqliteSetupSlides } from './components/SqliteSetupSlides';
+import {
+  SqliteAuditWorkspace,
+  type SqliteFilterMode,
+} from './components/SqliteAuditWorkspace';
+import type {
+  OfflineSchemaInfo,
+  OfflineSchemaMapping,
+  SqliteAuditOptions,
+  SqliteAuditResult,
+} from './sqlite/types';
 
 import composeRaw from '../film-auditor/docker-compose.yml?raw';
 import envExampleRaw from '../film-auditor/.env.example?raw';
@@ -80,7 +94,63 @@ interface ChangelogEntry {
   notes: string[];
 }
 
+interface WindowWithDirPicker {
+  showDirectoryPicker?: (opts?: { mode?: 'read' }) => Promise<FileSystemDirectoryHandle>;
+}
+
 const CHANGELOG_ENTRIES: ChangelogEntry[] = [
+  {
+    version: 'v1.9',
+    date: '2026-12-14',
+    notes: [
+      'Added persistent "Mark as Checked" actions on individual files, film roll headers, and Similar Folder Bundles to record files and folders confirmed as exported.',
+      'Added a "Hide Checked" filter toggle, checked counters in bundle verdicts, and user_checked_exported status in CSV exports.',
+    ],
+  },
+  {
+    version: 'v1.8',
+    date: '2026-12-14',
+    notes: [
+      'Added automatic Skip JPG Dups filter to ignore JPG scan folders when matching TIFF/RAW masters were already exported.',
+      'Added Lightroom Pick/Reject flag filtering (defaults to Exclude Rejected / Bad shots, with Unflagged Only, Picked, and Rejected modes).',
+      'Replaced 60,000-file .lrdata folder upload prompt with direct scan-file previews (JPG/TIFF/DNG) and on-demand .lrdata folder handle linking.',
+    ],
+  },
+  {
+    version: 'v1.7',
+    date: '2026-12-14',
+    notes: [
+      'Added streaming support for Offline Files .csv / .tsv exports (single or multiple per-drive CSVs) alongside .sqlite databases.',
+      'Auto-detects CSV delimiters, file paths, folders, human-readable sizes, drive names, and folder/file types in 2MB chunks.',
+    ],
+  },
+  {
+    version: 'v1.6',
+    date: '2026-12-14',
+    notes: [
+      'Added Smart Duplicate & Cross-Folder Matching (matches files imported from Downloads or alternate folders, renamed originals, and Virtual Copy exports).',
+      'Added one-click "+ Add .lrcat & Re-scan" and "Re-scan" toolbar actions to immediately cross-check all files when adding catalogs.',
+      'Added local Lightroom Previews.lrdata / Smart Previews.lrdata thumbnail extraction inside the browser worker.',
+    ],
+  },
+  {
+    version: 'v1.5',
+    date: '2026-12-13',
+    notes: [
+      'Added Drive Name filter (auto-extracted from Offline Files volume columns/tables or mount paths like Extreme 1, Extreme 2, PM, YMP, Local).',
+      'Added Date Imported filter (from Lightroom AgLibraryImport) and a dedicated Unexported Flag toggle.',
+      'Added Group by Similar Folder view to bundle matching lab/roll folders and spot whole-folder vs partial-file gaps.',
+    ],
+  },
+  {
+    version: 'v1.4',
+    date: '2026-12-13',
+    notes: [
+      'Added local SQLite Mode ("Use SQLite Mode" on the first setup page) powered by in-browser SQLite WebAssembly.',
+      'Supports 1 Offline Files .sqlite database + multiple .lrcat catalogs sequentially with zero cloud uploads.',
+      'Filters TIFF film scans inside FILM folders, auto-detects Offline Files schemas, and exports CSV gap reports.',
+    ],
+  },
   {
     version: 'v1.3',
     date: '2026-12-06',
@@ -294,6 +364,10 @@ export default function App() {
     return localStorage.getItem('film_auditor_dark') === 'true';
   });
 
+  const [appMode, setAppMode] = useState<'nas' | 'sqlite'>(() => {
+    return localStorage.getItem('film_auditor_mode') === 'sqlite' ? 'sqlite' : 'nas';
+  });
+
   // First-open Setup Slides state
   const [showSetup, setShowSetup] = useState<boolean>(() => {
     return localStorage.getItem('film_auditor_setup_done') !== 'true';
@@ -301,10 +375,52 @@ export default function App() {
   const [setupSlide, setSetupSlide] = useState<number>(0);
   const [showChangelog, setShowChangelog] = useState<boolean>(false);
 
-  // Gallery state
+  // Local SQLite Mode state
+  const workerRef = useRef<Worker | null>(null);
+  const lrdataHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
+  const thumbnailsRef = useRef<Record<string, string>>({});
+  const [sqliteSlide, setSqliteSlide] = useState<number>(0);
+  const [offlineFiles, setOfflineFiles] = useState<File[]>([]);
+  const [lrcatFiles, setLrcatFiles] = useState<File[]>([]);
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [loadingPreviews, setLoadingPreviews] = useState<boolean>(false);
+  const [previewNotice, setPreviewNotice] = useState<string | null>(null);
+  const [inspectingSchema, setInspectingSchema] = useState<boolean>(false);
+  const [offlineSchema, setOfflineSchema] = useState<OfflineSchemaInfo | null>(null);
+  const [schemaOverride, setSchemaOverride] = useState<Partial<OfflineSchemaMapping>>({});
+  const [sqliteOptions, setSqliteOptions] = useState<SqliteAuditOptions>({
+    folderKeyword: 'FILM',
+    pathAnchor: 'YMP 2026/FILM/',
+    extensions: ['.tif', '.tiff'],
+    smartMatch: true,
+  });
+  const [runningAudit, setRunningAudit] = useState<boolean>(false);
+  const [progressText, setProgressText] = useState<string>('');
+  const [workerError, setWorkerError] = useState<string | null>(null);
+  const [sqliteResult, setSqliteResult] = useState<SqliteAuditResult | null>(null);
+  const [sqliteFilter, setSqliteFilter] = useState<SqliteFilterMode>('all');
+  const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('film_auditor_checked_paths');
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+
+  // Gallery state (NAS Mode)
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [selectedRoll, setSelectedRoll] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [nasHideChecked, setNasHideChecked] = useState<boolean>(false);
+  const [nasCheckedIds, setNasCheckedIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('film_auditor_nas_checked');
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
 
@@ -320,6 +436,39 @@ export default function App() {
   const [activeFile, setActiveFile] = useState<SourceFileKey>('docker-compose.yml');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
+
+  useEffect(() => {
+    localStorage.setItem('film_auditor_mode', appMode);
+  }, [appMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('film_auditor_checked_paths', JSON.stringify(Array.from(checkedPaths)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [checkedPaths]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('film_auditor_nas_checked', JSON.stringify(Array.from(nasCheckedIds)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [nasCheckedIds]);
+
+  const supportsDirPicker =
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as WindowWithDirPicker).showDirectoryPicker === 'function';
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      Object.values(thumbnailsRef.current).forEach((url) => URL.revokeObjectURL(url));
+      thumbnailsRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -554,6 +703,7 @@ TZ=${config.timezone}
 
   const filteredFrames = useMemo(() => {
     return PREVIEW_FRAMES.filter((frame) => {
+      if (nasHideChecked && nasCheckedIds.has(frame.id)) return false;
       if (selectedRoll !== 'all' && frame.rollName !== selectedRoll) return false;
       if (filterMode === 'unimported' && frame.lrStatus !== 'unimported') return false;
       if (filterMode === 'imported' && frame.lrStatus !== 'imported') return false;
@@ -569,7 +719,7 @@ TZ=${config.timezone}
       }
       return true;
     });
-  }, [filterMode, selectedRoll, searchTerm]);
+  }, [nasHideChecked, nasCheckedIds, filterMode, selectedRoll, searchTerm]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -604,7 +754,264 @@ TZ=${config.timezone}
 
   function openSetup() {
     setSetupSlide(0);
+    setSqliteSlide(0);
     setShowSetup(true);
+  }
+
+  function handleToggleCheckPath(normalizedPath: string) {
+    setCheckedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(normalizedPath)) next.delete(normalizedPath);
+      else next.add(normalizedPath);
+      return next;
+    });
+  }
+
+  function handleSetCheckPaths(normalizedPaths: string[], checked: boolean) {
+    setCheckedPaths((prev) => {
+      const next = new Set(prev);
+      for (const p of normalizedPaths) {
+        if (checked) next.add(p);
+        else next.delete(p);
+      }
+      return next;
+    });
+  }
+
+  function handleClearCheckedPaths() {
+    setCheckedPaths(new Set());
+  }
+
+  function toggleNasCheckedId(id: string) {
+    setNasCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function setNasCheckedMany(ids: string[], checked: boolean) {
+    setNasCheckedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  function replaceThumbnails(next: Record<string, string>) {
+    Object.values(thumbnailsRef.current).forEach((url) => URL.revokeObjectURL(url));
+    thumbnailsRef.current = next;
+    setThumbnails(next);
+  }
+
+  function mergeThumbnails(additions: Record<string, string>) {
+    const merged: Record<string, string> = { ...thumbnailsRef.current };
+    for (const [id, url] of Object.entries(additions)) {
+      if (merged[id]) {
+        URL.revokeObjectURL(merged[id]);
+      }
+      merged[id] = url;
+    }
+    thumbnailsRef.current = merged;
+    setThumbnails(merged);
+  }
+
+  function ensureWorker(): Worker {
+    if (!workerRef.current) {
+      const worker = new Worker(new URL('./sqlite/sqliteWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (msg.type === 'PROGRESS') {
+          setProgressText(msg.message);
+        } else if (msg.type === 'SCHEMA_RESULT') {
+          setInspectingSchema(false);
+          setOfflineSchema(msg.schema);
+          setSchemaOverride({});
+          setProgressText('');
+        } else if (msg.type === 'AUDIT_RESULT') {
+          const nextResult = msg.result as SqliteAuditResult;
+          setRunningAudit(false);
+          setProgressText('');
+          setWorkerError(null);
+          setPreviewNotice(null);
+          setSqliteResult(nextResult);
+          localStorage.setItem('film_auditor_setup_done', 'true');
+          setShowSetup(false);
+          replaceThumbnails({});
+          if (lrdataHandleRef.current) {
+            setLoadingPreviews(true);
+            setProgressText('Reading linked .lrdata previews on demand...');
+            worker.postMessage({
+              type: 'LOAD_LRDATA_HANDLE',
+              dirHandle: lrdataHandleRef.current,
+              auditFiles: nextResult.files,
+            });
+          }
+        } else if (msg.type === 'PREVIEWS_RESULT') {
+          setLoadingPreviews(false);
+          setProgressText('');
+          const extracted = msg.previews as Array<{ fileId: string; jpegBytes: Uint8Array }>;
+          if (extracted.length === 0) {
+            setPreviewNotice(
+              'No matching thumbnails found for those files. Select JPG/TIFF/DNG scans whose filenames match the audited list, or link the catalog Previews.lrdata folder.'
+            );
+            return;
+          }
+          setPreviewNotice(null);
+          const nextThumbs: Record<string, string> = {};
+          for (const item of extracted) {
+            const copy = new Uint8Array(item.jpegBytes);
+            const blob = new Blob([copy], { type: 'image/jpeg' });
+            nextThumbs[item.fileId] = URL.createObjectURL(blob);
+          }
+          mergeThumbnails(nextThumbs);
+        } else if (msg.type === 'ERROR') {
+          setInspectingSchema(false);
+          setRunningAudit(false);
+          setLoadingPreviews(false);
+          setProgressText('');
+          setWorkerError(msg.error);
+        }
+      };
+      workerRef.current = worker;
+    }
+    return workerRef.current;
+  }
+
+  function inspectOfflineFiles(files: File[]) {
+    setOfflineSchema(null);
+    setSchemaOverride({});
+    setWorkerError(null);
+    if (files.length === 0) return;
+    setInspectingSchema(true);
+    const worker = ensureWorker();
+    worker.postMessage({ type: 'INSPECT_OFFLINE_DB', files });
+  }
+
+  function handleSelectOfflineFiles(files: File[]) {
+    setOfflineFiles(files);
+    inspectOfflineFiles(files);
+  }
+
+  function mergeLrcatFiles(prev: File[], newFiles: File[]): File[] {
+    const existingNames = new Set(prev.map((f) => `${f.name}-${f.size}`));
+    const uniqueNew = newFiles.filter((f) => !existingNames.has(`${f.name}-${f.size}`));
+    return [...prev, ...uniqueNew];
+  }
+
+  function handleAddOfflineCsvFiles(newFiles: File[]) {
+    const csvOnly = newFiles.filter((f) => /\.(csv|tsv|txt)$/i.test(f.name));
+    if (csvOnly.length === 0) return;
+    const merged = mergeLrcatFiles(offlineFiles, csvOnly);
+    setOfflineFiles(merged);
+    if (!offlineSchema) {
+      inspectOfflineFiles(merged);
+    }
+  }
+
+  function handleRemoveOfflineFile(index: number) {
+    const next = offlineFiles.filter((_, i) => i !== index);
+    setOfflineFiles(next);
+    if (next.length === 0) {
+      setOfflineSchema(null);
+      setSchemaOverride({});
+    }
+  }
+
+  function handleAddLrcatFiles(newFiles: File[]) {
+    setWorkerError(null);
+    setLrcatFiles((prev) => mergeLrcatFiles(prev, newFiles));
+  }
+
+  function handleRemoveLrcatFile(index: number) {
+    setLrcatFiles((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  function handleLoadScanFiles(files: File[]) {
+    if (files.length === 0 || !sqliteResult) return;
+    setPreviewNotice(null);
+    setLoadingPreviews(true);
+    setProgressText(`Extracting previews from ${files.length} selected file(s)...`);
+    const worker = ensureWorker();
+    worker.postMessage({
+      type: 'LOAD_LOCAL_SCAN_PREVIEWS',
+      files,
+      auditFiles: sqliteResult.files,
+    });
+  }
+
+  async function handleLinkLrdataOnDemand() {
+    if (!sqliteResult) return;
+    const picker = (window as unknown as WindowWithDirPicker).showDirectoryPicker;
+    if (typeof picker !== 'function') {
+      setPreviewNotice(
+        'Direct .lrdata folder linking is unavailable in this browser. Use "Preview Scans" to select individual roll files instead.'
+      );
+      return;
+    }
+    try {
+      const dirHandle = await picker({ mode: 'read' });
+      lrdataHandleRef.current = dirHandle;
+      setPreviewNotice(null);
+      setLoadingPreviews(true);
+      setProgressText('Reading .lrdata preview index on demand (no bulk upload)...');
+      const worker = ensureWorker();
+      worker.postMessage({
+        type: 'LOAD_LRDATA_HANDLE',
+        dirHandle,
+        auditFiles: sqliteResult.files,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        setPreviewNotice(
+          'Browser blocked folder picker inside this embedded frame. Use "Preview Scans" to select roll files directly, or open the app in a standalone tab to link .lrdata on demand.'
+        );
+        return;
+      }
+      setPreviewNotice(
+        err instanceof Error
+          ? err.message
+          : 'Could not open .lrdata folder. Use "Preview Scans" to select roll files instead.'
+      );
+    }
+  }
+
+  function runAuditWithCatalogs(catalogList: File[]) {
+    if (offlineFiles.length === 0 || catalogList.length === 0) return;
+    setWorkerError(null);
+    setRunningAudit(true);
+    setProgressText('Reading local files...');
+    const worker = ensureWorker();
+    worker.postMessage({
+      type: 'RUN_AUDIT',
+      offlineFiles,
+      lrcatFiles: catalogList,
+      options: {
+        ...sqliteOptions,
+        schemaOverride,
+      },
+    });
+  }
+
+  function handleRunSqliteAudit() {
+    runAuditWithCatalogs(lrcatFiles);
+  }
+
+  function handleAddCatalogsAndRescan(newFiles: File[]) {
+    const merged = mergeLrcatFiles(lrcatFiles, newFiles);
+    setLrcatFiles(merged);
+    if (offlineFiles.length > 0 && merged.length > 0) {
+      runAuditWithCatalogs(merged);
+    }
   }
 
   async function handleCopy(key: string, text: string) {
@@ -653,36 +1060,59 @@ TZ=${config.timezone}
       {/* Compact 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 bg-[#F6F6F4]/95 dark:bg-[#0D0D0C]/95 backdrop-blur border-b border-[#E5E5E2] dark:border-[#242422]">
         <div className="max-w-[1440px] mx-auto px-5 h-12 flex items-center justify-between gap-6">
-          <a
-            href="#top"
-            className="font-display font-semibold text-sm tracking-tight text-[#181816] dark:text-[#ECECE8] whitespace-nowrap shrink-0"
-          >
-            Film Auditor
-          </a>
+          <div className="flex items-center gap-3 shrink-0">
+            <a
+              href="#top"
+              className="font-display font-semibold text-sm tracking-tight text-[#181816] dark:text-[#ECECE8] whitespace-nowrap shrink-0"
+            >
+              Film Auditor
+            </a>
+            {appMode === 'sqlite' && (
+              <span className="text-[11px] font-mono text-[#6B6A66] dark:text-[#969590] whitespace-nowrap shrink-0">
+                · SQLite Mode
+              </span>
+            )}
+          </div>
 
           <nav className="hidden md:flex items-center gap-5 text-xs text-[#6B6A66] dark:text-[#969590]">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'unimported', label: 'Unimported' },
-                { id: 'imported', label: 'Imported' },
-                { id: 'exported', label: 'Exported' },
-                { id: 'zip', label: 'Inside Zip' },
-              ] as { id: FilterMode; label: string }[]
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFilterMode(tab.id)}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  filterMode === tab.id
-                    ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]'
-                    : 'hover:text-[#181816] dark:hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+            {(appMode === 'sqlite'
+              ? ([
+                  { id: 'all', label: 'All' },
+                  { id: 'unimported', label: 'Unimported' },
+                  { id: 'imported', label: 'Imported' },
+                  { id: 'exported', label: 'Exported' },
+                ] as { id: SqliteFilterMode; label: string }[])
+              : ([
+                  { id: 'all', label: 'All' },
+                  { id: 'unimported', label: 'Unimported' },
+                  { id: 'imported', label: 'Imported' },
+                  { id: 'exported', label: 'Exported' },
+                  { id: 'zip', label: 'Inside Zip' },
+                ] as { id: FilterMode; label: string }[])
+            ).map((tab) => {
+              const isActive =
+                appMode === 'sqlite' ? sqliteFilter === tab.id : filterMode === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    if (appMode === 'sqlite') {
+                      setSqliteFilter(tab.id as SqliteFilterMode);
+                    } else {
+                      setFilterMode(tab.id as FilterMode);
+                    }
+                  }}
+                  className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    isActive
+                      ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]'
+                      : 'hover:text-[#181816] dark:hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -691,7 +1121,7 @@ TZ=${config.timezone}
               onClick={openSetup}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {setupWarnings.length > 0 && (
+              {appMode === 'nas' && setupWarnings.length > 0 && (
                 <AlertTriangle
                   className="w-3 h-3 text-[#B45309] dark:text-[#FBBF24]"
                   aria-hidden="true"
@@ -700,15 +1130,17 @@ TZ=${config.timezone}
               <span>Redo Setup</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleDownloadBundle}
-              disabled={isDownloadingZip}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="w-3 h-3" aria-hidden="true" />
-              <span>{isDownloadingZip ? 'Zipping...' : 'Bundle'}</span>
-            </button>
+            {appMode === 'nas' && (
+              <button
+                type="button"
+                onClick={handleDownloadBundle}
+                disabled={isDownloadingZip}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                <span>{isDownloadingZip ? 'Zipping...' : 'Bundle'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -737,11 +1169,35 @@ TZ=${config.timezone}
         </div>
       </header>
 
-      {/* Main Photo-First Contact Sheet Workspace */}
+      {/* Main Workspace: SQLite Mode OR NAS Film Preview Mode */}
+      {appMode === 'sqlite' ? (
+        <SqliteAuditWorkspace
+          result={sqliteResult}
+          filterMode={sqliteFilter}
+          setFilterMode={setSqliteFilter}
+          onOpenSetup={openSetup}
+          canRescanNow={Boolean(offlineFiles.length > 0 && lrcatFiles.length > 0)}
+          runningAudit={runningAudit}
+          progressText={progressText}
+          onAddCatalogsAndRescan={handleAddCatalogsAndRescan}
+          onRescanNow={handleRunSqliteAudit}
+          onLoadScanFiles={handleLoadScanFiles}
+          onLinkLrdataOnDemand={handleLinkLrdataOnDemand}
+          supportsDirPicker={supportsDirPicker}
+          thumbnails={thumbnails}
+          loadingPreviews={loadingPreviews}
+          previewNotice={previewNotice}
+          onClearPreviewNotice={() => setPreviewNotice(null)}
+          checkedPaths={checkedPaths}
+          onToggleCheckPath={handleToggleCheckPath}
+          onSetCheckPaths={handleSetCheckPaths}
+          onClearCheckedPaths={handleClearCheckedPaths}
+        />
+      ) : (
       <main id="top" className="max-w-[1440px] mx-auto px-5 py-4">
         {/* Quiet Sub-Toolbar: Mobile filters + tiny inline counts + compact search */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E5E5E2] dark:border-[#242422]">
-          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-[#6B6A66] dark:text-[#969590]">
             <span>{rollStats.length} rolls</span>
             <span aria-hidden="true">·</span>
             <span>{aggregateStats.total} frames</span>
@@ -757,6 +1213,14 @@ TZ=${config.timezone}
             <span className="text-[#B91C1C] dark:text-[#F87171]">
               {aggregateStats.unimported} unimported
             </span>
+            {nasCheckedIds.size > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#15803D] dark:text-[#4ADE80]">
+                  {nasCheckedIds.size} checked
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto">
@@ -776,6 +1240,19 @@ TZ=${config.timezone}
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setNasHideChecked((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                nasHideChecked
+                  ? 'bg-[#15803D] text-white border-[#15803D]'
+                  : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#181816] dark:hover:border-[#6B6A66]'
+              }`}
+            >
+              <EyeOff className="w-3 h-3" aria-hidden="true" />
+              <span>Hide Checked{nasCheckedIds.size > 0 ? ` (${nasCheckedIds.size})` : ''}</span>
+            </button>
 
             <div className="relative flex-1 sm:w-56">
               <Search
@@ -851,13 +1328,35 @@ TZ=${config.timezone}
           </aside>
 
           <section className="lg:col-span-9 xl:col-span-10">
-            <div className="flex items-baseline justify-between gap-4 mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
               <h1 className="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]">
                 {selectedRoll === 'all' ? 'All Rolls' : selectedRoll}
               </h1>
-              <span className="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono">
-                {filteredFrames.length} frames
-              </span>
+              <div className="flex items-center gap-3">
+                {selectedRoll !== 'all' && filteredFrames.length > 0 && (() => {
+                  const rollFrameIds = PREVIEW_FRAMES.filter((f) => f.rollName === selectedRoll).map(
+                    (f) => f.id
+                  );
+                  const allRollChecked = rollFrameIds.every((id) => nasCheckedIds.has(id));
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setNasCheckedMany(rollFrameIds, !allRollChecked)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        allRollChecked
+                          ? 'bg-[#15803D] text-white border-[#15803D]'
+                          : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'
+                      }`}
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{allRollChecked ? 'Roll Checked' : 'Mark Roll Checked'}</span>
+                    </button>
+                  );
+                })()}
+                <span className="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono tabular-nums">
+                  {filteredFrames.length} frames
+                </span>
+              </div>
             </div>
 
             {filteredFrames.length === 0 ? (
@@ -870,6 +1369,7 @@ TZ=${config.timezone}
                   onClick={() => {
                     setFilterMode('all');
                     setSelectedRoll('all');
+                    setNasHideChecked(false);
                     setSearchTerm('');
                   }}
                   className="mt-3 px-3 py-1.5 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
@@ -879,68 +1379,100 @@ TZ=${config.timezone}
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                {filteredFrames.map((frame, idx) => (
-                  <button
-                    key={frame.id}
-                    type="button"
-                    onClick={() => setLightboxIdx(idx)}
-                    className="group text-left bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#242422] rounded overflow-hidden hover:border-[#181816] dark:hover:border-[#6B6A66] transition-colors cursor-pointer"
-                  >
-                    <div className="aspect-[3/2] bg-[#1A1A18] overflow-hidden relative">
-                      {!failedImages[frame.id] ? (
-                        <img
-                          src={frame.imageUrl}
-                          alt={`${frame.filename} (${frame.stockNote})`}
-                          referrerPolicy="no-referrer"
-                          onError={() =>
-                            setFailedImages((prev) => ({ ...prev, [frame.id]: true }))
-                          }
-                          className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-[#1A1A18] text-[#969590]">
-                          <Film className="w-5 h-5 text-[#D95D24]" aria-hidden="true" />
-                          <span className="font-mono text-[10px]">{frame.ext}</span>
+                {filteredFrames.map((frame, idx) => {
+                  const isChecked = nasCheckedIds.has(frame.id);
+                  return (
+                    <div
+                      key={frame.id}
+                      className={`group bg-white dark:bg-[#161614] border rounded overflow-hidden flex flex-col justify-between transition-colors ${
+                        isChecked
+                          ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40'
+                          : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setLightboxIdx(idx)}
+                        className="text-left w-full flex-1 cursor-pointer"
+                      >
+                        <div className="aspect-[3/2] bg-[#1A1A18] overflow-hidden relative">
+                          {!failedImages[frame.id] ? (
+                            <img
+                              src={frame.imageUrl}
+                              alt={`${frame.filename} (${frame.stockNote})`}
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setFailedImages((prev) => ({ ...prev, [frame.id]: true }))
+                              }
+                              className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-[#1A1A18] text-[#969590]">
+                              <Film className="w-5 h-5 text-[#D95D24]" aria-hidden="true" />
+                              <span className="font-mono text-[10px]">{frame.ext}</span>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
 
-                    <div className="px-2.5 py-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate">
-                          {frame.filename}
-                        </span>
-                        <span className="font-mono text-[10px] text-[#6B6A66] dark:text-[#8E8D89] shrink-0">
-                          {frame.sizeMb}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1 text-[10px] mt-0.5">
-                        <span className={statusTextClass(frame.lrStatus)}>
-                          {statusLabel(frame.lrStatus)}
-                        </span>
-                        {frame.inZip && (
-                          <>
-                            <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
-                              ·
+                        <div className="px-2.5 pt-2 pb-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate">
+                              {frame.filename}
                             </span>
-                            <span className="text-[#6B6A66] dark:text-[#969590]">Zip</span>
-                          </>
-                        )}
-                        <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="text-[#6B6A66] dark:text-[#969590] truncate">
-                          {frame.stockNote}
-                        </span>
+                            <span className="font-mono text-[10px] tabular-nums text-[#6B6A66] dark:text-[#8E8D89] shrink-0">
+                              {frame.sizeMb}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="px-2.5 pb-2 pt-1 flex items-center justify-between gap-2 text-[10px]">
+                        <div className="flex flex-wrap items-center gap-1 min-w-0">
+                          <span className={statusTextClass(frame.lrStatus)}>
+                            {statusLabel(frame.lrStatus)}
+                          </span>
+                          {isChecked && (
+                            <>
+                              <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="text-[#15803D] dark:text-[#4ADE80] font-medium">
+                                Checked
+                              </span>
+                            </>
+                          )}
+                          {frame.inZip && (
+                            <>
+                              <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="text-[#6B6A66] dark:text-[#969590]">Zip</span>
+                            </>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => toggleNasCheckedId(frame.id)}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            isChecked
+                              ? 'bg-[#15803D] text-white border-[#15803D]'
+                              : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
+                          }`}
+                        >
+                          <Check className="w-2.5 h-2.5" aria-hidden="true" />
+                          <span>{isChecked ? 'Checked' : 'Check'}</span>
+                        </button>
                       </div>
                     </div>
-                  </button>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
         </div>
       </main>
+      )}
 
       {/* First-Open / Redo Setup Slides Modal */}
       {showSetup && (
@@ -951,42 +1483,127 @@ TZ=${config.timezone}
           }}
         >
           <div className="max-w-3xl w-full bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#2C2C29] rounded-lg overflow-hidden shadow-xl max-h-[90vh] flex flex-col">
-            {/* Modal Header */}
-            <div className="px-5 py-3 border-b border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between gap-4 shrink-0">
-              <div className="flex items-center gap-4">
+            {/* Modal Header with Mode Switcher */}
+            <div className="px-5 py-3 border-b border-[#E5E5E2] dark:border-[#242422] flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3">
                 <span className="font-display text-xs font-semibold">
-                  OMV Docker Setup · Step {setupSlide + 1} of 4
+                  {appMode === 'sqlite'
+                    ? `SQLite Mode · Step ${sqliteSlide + 1} of 2`
+                    : `OMV Docker Setup · Step ${setupSlide + 1} of 4`}
                 </span>
-                <div className="hidden sm:flex items-center gap-1.5">
-                  {['Volumes', 'Lightroom Check', 'Deploy', 'Source Files'].map((label, i) => (
-                    <button
-                      key={label}
-                      type="button"
-                      onClick={() => setSetupSlide(i)}
-                      className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
-                        setupSlide === i
-                          ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium'
-                          : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                <div className="hidden sm:flex items-center gap-1">
+                  {appMode === 'sqlite'
+                    ? ['Databases', 'Filters & Run'].map((label, i) => (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setSqliteSlide(i)}
+                          className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
+                            sqliteSlide === i
+                              ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium'
+                              : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))
+                    : ['Volumes', 'Lightroom Check', 'Deploy', 'Source Files'].map((label, i) => (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setSetupSlide(i)}
+                          className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
+                            setupSlide === i
+                              ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium'
+                              : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={completeSetup}
-                className="inline-flex items-center gap-1 text-[11px] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white cursor-pointer"
-              >
-                <span>Skip to Previews</span>
-                <X className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMode = appMode === 'nas' ? 'sqlite' : 'nas';
+                    setAppMode(nextMode);
+                    setSqliteSlide(0);
+                    setSetupSlide(0);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#D95D24] cursor-pointer"
+                >
+                  <Database className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
+                  <span>{appMode === 'nas' ? 'Use SQLite Mode' : 'Switch to NAS Mode'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={completeSetup}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white cursor-pointer"
+                >
+                  <span>Close</span>
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             {/* Slide Body */}
             <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {appMode === 'sqlite' ? (
+                <SqliteSetupSlides
+                  slide={sqliteSlide}
+                  setSlide={setSqliteSlide}
+                  offlineFiles={offlineFiles}
+                  onSelectOfflineFiles={handleSelectOfflineFiles}
+                  onAddOfflineCsvFiles={handleAddOfflineCsvFiles}
+                  onRemoveOfflineFile={handleRemoveOfflineFile}
+                  lrcatFiles={lrcatFiles}
+                  onAddLrcatFiles={handleAddLrcatFiles}
+                  onRemoveLrcatFile={handleRemoveLrcatFile}
+                  inspectingSchema={inspectingSchema}
+                  offlineSchema={offlineSchema}
+                  schemaOverride={schemaOverride}
+                  setSchemaOverride={setSchemaOverride}
+                  options={sqliteOptions}
+                  setOptions={setSqliteOptions}
+                  runningAudit={runningAudit}
+                  hasPriorResult={Boolean(sqliteResult)}
+                  progressText={progressText}
+                  workerError={workerError}
+                  onRunAudit={handleRunSqliteAudit}
+                />
+              ) : (
+                <>
+              {/* First-Setup-Page Pop-Up Banner to Use SQLite Mode */}
+              {setupSlide === 0 && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded border border-[#D95D24]/35 bg-[#D95D24]/5">
+                  <div className="space-y-0.5">
+                    <div className="text-[11px] font-semibold text-[#181816] dark:text-[#ECECE8]">
+                      Auditing without scanning the NAS filesystem?
+                    </div>
+                    <p className="text-[11px] text-[#575653] dark:text-[#969590]">
+                      Analyze Offline Files <code className="font-mono">.csv</code> exports or{' '}
+                      <code className="font-mono">.sqlite</code> databases against multiple{' '}
+                      <code className="font-mono">.lrcat</code> catalogs 100% locally in your browser.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppMode('sqlite');
+                      setSqliteSlide(0);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium bg-[#D95D24] text-white rounded hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Database className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Use SQLite Mode</span>
+                  </button>
+                </div>
+              )}
+
               {/* Diagnostic Status Banner for Current Slide */}
               {activeSlideWarnings.length > 0 ? (
                 <div className="space-y-1.5">
@@ -1288,54 +1905,104 @@ docker compose up -d --build`}
                   </pre>
                 </div>
               )}
+                </>
+              )}
             </div>
 
             {/* Slide Footer Navigation */}
             <div className="px-5 py-3 border-t border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between gap-4 shrink-0">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleDownloadBundle}
-                  disabled={isDownloadingZip}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
-                >
-                  <Download className="w-3 h-3" aria-hidden="true" />
-                  <span>Download ZIP</span>
-                </button>
-                {setupWarnings.length > 0 && (
-                  <span className="text-[11px] text-[#B45309] dark:text-[#FBBF24] font-mono">
-                    {setupWarnings.length} check{setupWarnings.length === 1 ? '' : 's'} to review
-                  </span>
-                )}
-              </div>
+              {appMode === 'sqlite' ? (
+                <>
+                  <div className="text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
+                    {offlineFiles.length === 0
+                      ? 'No Offline Files source'
+                      : offlineFiles.length === 1
+                      ? offlineFiles[0].name
+                      : `${offlineFiles.length} CSV files`}{' '}
+                    · {lrcatFiles.length} catalog{lrcatFiles.length === 1 ? '' : 's'}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSqliteSlide((s) => Math.max(0, s - 1))}
+                      disabled={sqliteSlide === 0}
+                      className="px-3 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded disabled:opacity-40 cursor-pointer"
+                    >
+                      Back
+                    </button>
+                    {sqliteSlide === 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setSqliteSlide(1)}
+                        className="px-3 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={
+                          offlineFiles.length === 0 ||
+                          lrcatFiles.length === 0 ||
+                          sqliteOptions.extensions.length === 0 ||
+                          runningAudit
+                        }
+                        onClick={handleRunSqliteAudit}
+                        className="px-3 py-1 text-[11px] font-medium bg-[#D95D24] text-white rounded disabled:opacity-40 cursor-pointer"
+                      >
+                        {runningAudit ? 'Running...' : 'Run Local Audit'}
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownloadBundle}
+                      disabled={isDownloadingZip}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" aria-hidden="true" />
+                      <span>Download ZIP</span>
+                    </button>
+                    {setupWarnings.length > 0 && (
+                      <span className="text-[11px] text-[#B45309] dark:text-[#FBBF24] font-mono">
+                        {setupWarnings.length} check{setupWarnings.length === 1 ? '' : 's'} to review
+                      </span>
+                    )}
+                  </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSetupSlide((s) => Math.max(0, s - 1))}
-                  disabled={setupSlide === 0}
-                  className="px-3 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded disabled:opacity-40 cursor-pointer"
-                >
-                  Back
-                </button>
-                {setupSlide < 3 ? (
-                  <button
-                    type="button"
-                    onClick={() => setSetupSlide((s) => Math.min(3, s + 1))}
-                    className="px-3 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
-                  >
-                    Next
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={completeSetup}
-                    className="px-3 py-1 text-[11px] font-medium bg-[#D95D24] text-white rounded cursor-pointer"
-                  >
-                    Complete Setup
-                  </button>
-                )}
-              </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSetupSlide((s) => Math.max(0, s - 1))}
+                      disabled={setupSlide === 0}
+                      className="px-3 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded disabled:opacity-40 cursor-pointer"
+                    >
+                      Back
+                    </button>
+                    {setupSlide < 3 ? (
+                      <button
+                        type="button"
+                        onClick={() => setSetupSlide((s) => Math.min(3, s + 1))}
+                        className="px-3 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={completeSetup}
+                        className="px-3 py-1 text-[11px] font-medium bg-[#D95D24] text-white rounded cursor-pointer"
+                      >
+                        Complete Setup
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -1360,7 +2027,7 @@ docker compose up -d --build`}
                 Close
               </button>
             </div>
-            <div className="p-5 space-y-4 divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+            <div className="p-5 space-y-4 divide-y divide-[#E5E5E2] dark:divide-[#242422] max-h-[75vh] overflow-y-auto">
               {CHANGELOG_ENTRIES.map((entry, i) => (
                 <div key={entry.version} className={i > 0 ? 'pt-3 space-y-1.5' : 'space-y-1.5'}>
                   <div className="flex items-center gap-2 font-mono text-[11px]">
@@ -1419,6 +2086,9 @@ docker compose up -d --build`}
             <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-[11px] text-[#C7C6C2] font-mono">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span>{statusLabel(filteredFrames[lightboxIdx].lrStatus)}</span>
+                {nasCheckedIds.has(filteredFrames[lightboxIdx].id) && (
+                  <span className="text-[#4ADE80]">· Checked (Confirmed Exported)</span>
+                )}
                 {filteredFrames[lightboxIdx].lrCatalog && (
                   <span>· {filteredFrames[lightboxIdx].lrCatalog}</span>
                 )}
@@ -1429,6 +2099,22 @@ docker compose up -d --build`}
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => toggleNasCheckedId(filteredFrames[lightboxIdx].id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                    nasCheckedIds.has(filteredFrames[lightboxIdx].id)
+                      ? 'bg-[#15803D] text-white border-[#15803D]'
+                      : 'border-[#3F3F3C] hover:bg-[#272725]'
+                  }`}
+                >
+                  <Check className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {nasCheckedIds.has(filteredFrames[lightboxIdx].id)
+                      ? 'Checked'
+                      : 'Mark Checked'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={() =>
