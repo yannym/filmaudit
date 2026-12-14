@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -18,21 +19,29 @@ from pathlib import Path
 from typing import Any
 
 import rawpy
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, ImageOps
 
 FILM_ROOT = Path(os.getenv("FILM_ROOT", "/film"))
 CATALOG_DIR = Path(os.getenv("CATALOG_DIR", "/catalogs"))
 CACHE_DIR = Path(os.getenv("CACHE_DIR", "/cache"))
+OFFLINE_CSV_DIR = Path(os.getenv("OFFLINE_CSV_DIR", "/offline-csv"))
+CACHE_CSV_DIR = CACHE_DIR / "offline_csv"
+CACHE_CATALOG_DIR = CACHE_DIR / "catalogs"
 THUMBS_DIR = CACHE_DIR / "thumbs"
 INDEX_DB_PATH = CACHE_DIR / "film_audit.db"
-PATH_ANCHOR = os.getenv("PATH_ANCHOR", "YMP 2026/FILM/")
+PATH_ANCHOR = os.getenv("PATH_ANCHOR", "BACKUPS/")
+FILM_FOLDER_FILTER = os.getenv("FILM_FOLDER_FILTER", "FILM").strip()
+CSV_FOLDER_KEYWORD = os.getenv("CSV_FOLDER_KEYWORD", "FILM").strip().lower()
 THUMB_SIZE = int(os.getenv("THUMB_SIZE", "400"))
 SCAN_ON_STARTUP = os.getenv("SCAN_ON_STARTUP", "true").lower() == "true"
 
 MAX_ZIP_MEMBER_BYTES = 300 * 1024 * 1024  # 300 MB safety cap per archive member
 THUMB_NAME_RE = re.compile(r"^[a-f0-9]{32}\.jpg$")
+CSV_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+\.(csv|tsv|txt)$", re.IGNORECASE)
+LRCAT_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+\.lrcat$", re.IGNORECASE)
+YMP_YEAR_RE = re.compile(r"(?:^|/)(ymp[\s_-]*20\d{2}/.+)$", re.IGNORECASE)
 
 RAW_EXTENSIONS = {
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf",
@@ -62,6 +71,8 @@ JOIN Adobe_images img ON img.rootFile = lf.id_local;
 """
 
 scan_lock = threading.Lock()
+thumb_locks_guard = threading.Lock()
+thumb_locks: dict[str, threading.Lock] = {}
 scan_state: dict[str, Any] = {
     "running": False,
     "phase": "idle",
@@ -70,7 +81,21 @@ scan_state: dict[str, Any] = {
     "current_file": "",
     "last_finished_at": None,
     "last_error": None,
+    "scan_mode": "full_walk",
+    "csv_matched_dirs": 0,
+    "matched_film_roots": [],
 }
+
+
+def _get_thumb_lock(thumb_hash: str) -> threading.Lock:
+    with thumb_locks_guard:
+        lock = thumb_locks.get(thumb_hash)
+        if lock is None:
+            if len(thumb_locks) > 4096:
+                thumb_locks.clear()
+            lock = threading.Lock()
+            thumb_locks[thumb_hash] = lock
+        return lock
 
 
 def get_db() -> sqlite3.Connection:
@@ -81,11 +106,13 @@ def get_db() -> sqlite3.Connection:
 
 def init_db() -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_CSV_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_CATALOG_DIR.mkdir(parents=True, exist_ok=True)
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
     with get_db() as conn:
         conn.executescript(
             """
-            PRAGMA journal_mode=WAL;
+            PRAGMA journal_mode=DELETE;
 
             CREATE TABLE IF NOT EXISTS rolls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,6 +151,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_files_roll_id ON files(roll_id);
             CREATE INDEX IF NOT EXISTS idx_files_status ON files(lr_status);
 
+            CREATE TABLE IF NOT EXISTS file_flags (
+                rel_path TEXT PRIMARY KEY,
+                user_checked INTEGER NOT NULL DEFAULT 0,
+                needs_edit INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS catalogs (
                 filename TEXT PRIMARY KEY,
                 file_count INTEGER NOT NULL DEFAULT 0,
@@ -131,17 +165,38 @@ def init_db() -> None:
                 mtime INTEGER NOT NULL DEFAULT 0,
                 error TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS scan_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
 
 
+def _parse_anchors(anchor_str: str) -> list[str]:
+    return [
+        a.replace("\\", "/").strip().strip("/")
+        for a in anchor_str.split(",")
+        if a.strip()
+    ]
+
+
+def _parse_folder_keywords(keyword_str: str) -> list[str]:
+    return [k.strip().lower() for k in keyword_str.split(",") if k.strip()]
+
+
 def normalize_path(raw_path: str, anchor: str = PATH_ANCHOR) -> str:
     clean = raw_path.replace("\\", "/").strip()
-    clean_anchor = anchor.replace("\\", "/").strip().strip("/")
-    if clean_anchor:
-        idx = clean.lower().find(clean_anchor.lower())
+    lower_clean = clean.lower()
+    for clean_anchor in _parse_anchors(anchor):
+        idx = lower_clean.find(clean_anchor.lower())
         if idx != -1:
             return clean[idx + len(clean_anchor):].lstrip("/").lower()
+    # Fallback: align multi-year YMP folders (YMP 2022, YMP 2023, ..., YMP 2026) even across drives
+    ymp_match = YMP_YEAR_RE.search(clean)
+    if ymp_match:
+        return ymp_match.group(1).lstrip("/").lower()
     return clean.lstrip("/").lower()
 
 
@@ -151,8 +206,139 @@ def is_ignored_name(name: str) -> bool:
     return (
         base.startswith("._")
         or base in {".DS_Store", "Thumbs.db"}
+        or base.lower().endswith(".lrdata")
         or "__MACOSX" in p.parts
     )
+
+
+def is_film_scan_relpath(rel_path: str) -> bool:
+    keywords = _parse_folder_keywords(FILM_FOLDER_FILTER)
+    if not keywords:
+        return True
+    root_name = FILM_ROOT.name.lower()
+    if any(kw in root_name for kw in keywords):
+        return True
+    parent_parts = [p.lower() for p in Path(rel_path).parent.parts]
+    return any(kw in part for part in parent_parts for kw in keywords)
+
+
+def _should_skip_dir(dirname: str) -> bool:
+    return (
+        dirname.startswith(".")
+        or dirname == "__MACOSX"
+        or dirname.lower().endswith(".lrdata")
+    )
+
+
+def _walk_safe(base_dir: Path):
+    """
+    os.walk with followlinks=True and realpath cycle detection so symlinked
+    NAS/mergerfs folders are traversed without infinite loops or FUSE inode issues.
+    """
+    visited_realpaths: set[str] = set()
+    try:
+        visited_realpaths.add(os.path.realpath(base_dir))
+    except OSError:
+        pass
+
+    for root, dirs, files in os.walk(base_dir, followlinks=True):
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            if _should_skip_dir(d):
+                continue
+            cand = Path(root) / d
+            try:
+                real = os.path.realpath(cand)
+                if real in visited_realpaths:
+                    continue
+                visited_realpaths.add(real)
+                kept_dirs.append(d)
+            except OSError:
+                continue
+        dirs[:] = kept_dirs
+        yield root, dirs, files
+
+
+def find_film_root_dirs(max_depth: int = 4) -> list[Path]:
+    """
+    Shallowly locate folders matching FILM_FOLDER_FILTER (e.g. 'FILM') up to
+    `max_depth` levels under FILM_ROOT so we don't crawl unrelated multi-TB
+    digital/export directories across the NAS pool.
+    """
+    if not FILM_ROOT.exists() or not FILM_ROOT.is_dir():
+        return []
+
+    keywords = _parse_folder_keywords(FILM_FOLDER_FILTER)
+    if not keywords:
+        return [FILM_ROOT]
+
+    root_name = FILM_ROOT.name.lower()
+    if any(kw in root_name for kw in keywords):
+        return [FILM_ROOT]
+
+    matched: list[Path] = []
+    visited_realpaths: set[str] = set()
+    try:
+        visited_realpaths.add(os.path.realpath(FILM_ROOT))
+    except OSError:
+        return []
+
+    queue: list[tuple[Path, int]] = [(FILM_ROOT, 0)]
+    while queue:
+        cur_dir, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+
+        for child in children:
+            if _should_skip_dir(child.name):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+                real = os.path.realpath(child)
+                if real in visited_realpaths:
+                    continue
+                visited_realpaths.add(real)
+            except OSError:
+                continue
+
+            lower_name = child.name.lower()
+            if any(kw in lower_name for kw in keywords):
+                matched.append(child)
+            elif depth + 1 < max_depth:
+                queue.append((child, depth + 1))
+
+    return matched
+
+
+def get_film_root_diagnostics() -> dict[str, Any]:
+    exists = FILM_ROOT.exists()
+    readable = False
+    entries: list[str] = []
+    if exists and FILM_ROOT.is_dir():
+        try:
+            children = sorted(FILM_ROOT.iterdir(), key=lambda p: p.name.lower())
+            readable = True
+            for child in children[:25]:
+                if child.name.startswith("."):
+                    continue
+                suffix = "/" if child.is_dir() else ""
+                entries.append(f"{child.name}{suffix}")
+        except OSError:
+            readable = False
+
+    return {
+        "film_root": str(FILM_ROOT),
+        "film_root_exists": exists,
+        "film_root_readable": readable,
+        "film_root_entries": entries,
+        "film_folder_filter": FILM_FOLDER_FILTER,
+        "matched_film_roots": list(scan_state.get("matched_film_roots") or []),
+    }
 
 
 def open_lrcat_readonly(lrcat_path: Path) -> tuple[sqlite3.Connection, Path | None]:
@@ -170,16 +356,44 @@ def open_lrcat_readonly(lrcat_path: Path) -> tuple[sqlite3.Connection, Path | No
         return conn, tmp_dir
 
 
+def list_uploaded_catalogs() -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if not CACHE_CATALOG_DIR.exists():
+        return found
+    for p in sorted(CACHE_CATALOG_DIR.iterdir()):
+        if not p.is_file() or is_ignored_name(p.name) or p.suffix.lower() != ".lrcat":
+            continue
+        stat = p.stat()
+        found.append(
+            {
+                "name": p.name,
+                "source": "uploaded",
+                "size_bytes": stat.st_size,
+                "mtime": int(stat.st_mtime),
+            }
+        )
+    return found
+
+
 def load_lightroom_catalogs() -> tuple[dict[str, tuple[int, str]], list[dict[str, Any]]]:
     lr_index: dict[str, tuple[int, str]] = {}
     catalog_meta: list[dict[str, Any]] = []
 
-    if not CATALOG_DIR.exists():
-        return lr_index, catalog_meta
-
-    for lrcat_path in sorted(CATALOG_DIR.rglob("*.lrcat")):
-        if is_ignored_name(lrcat_path.name):
+    lrcat_paths: list[Path] = []
+    seen_resolved: set[str] = set()
+    for base_dir in (CATALOG_DIR, CACHE_CATALOG_DIR):
+        if not base_dir.exists():
             continue
+        for lrcat_path in sorted(base_dir.rglob("*.lrcat")):
+            if is_ignored_name(lrcat_path.name):
+                continue
+            key = str(lrcat_path.resolve())
+            if key in seen_resolved:
+                continue
+            seen_resolved.add(key)
+            lrcat_paths.append(lrcat_path)
+
+    for lrcat_path in lrcat_paths:
         tmp_dir: Path | None = None
         conn: sqlite3.Connection | None = None
         row_count = 0
@@ -219,6 +433,193 @@ def load_lightroom_catalogs() -> tuple[dict[str, tuple[int, str]], list[dict[str
     return lr_index, catalog_meta
 
 
+def list_offline_csv_paths() -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for base_dir, source in ((OFFLINE_CSV_DIR, "mounted"), (CACHE_CSV_DIR, "uploaded")):
+        if not base_dir.exists():
+            continue
+        for p in sorted(base_dir.iterdir()):
+            if not p.is_file() or is_ignored_name(p.name):
+                continue
+            if p.suffix.lower() not in {".csv", ".tsv", ".txt"}:
+                continue
+            key = str(p.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            stat = p.stat()
+            found.append(
+                {
+                    "name": p.name,
+                    "source": source,
+                    "size_bytes": stat.st_size,
+                    "mtime": int(stat.st_mtime),
+                    "path": p,
+                }
+            )
+    return found
+
+
+def _detect_csv_delimiter(sample_line: str) -> str:
+    tabs = sample_line.count("\t")
+    semis = sample_line.count(";")
+    commas = sample_line.count(",")
+    if tabs > commas and tabs >= semis:
+        return "\t"
+    if semis > commas:
+        return ";"
+    return ","
+
+
+def resolve_csv_target_dirs() -> tuple[list[Path], dict[str, Any]]:
+    """
+    Reads Offline Files .csv/.tsv exports (from /offline-csv or /cache/offline_csv)
+    to locate directories on FILM_ROOT containing film scans without walking the
+    entire mergerfs tree from scratch.
+    """
+    csv_entries = list_offline_csv_paths()
+    meta: dict[str, Any] = {
+        "csv_files": [
+            {
+                "name": e["name"],
+                "source": e["source"],
+                "size_bytes": e["size_bytes"],
+                "mtime": e["mtime"],
+            }
+            for e in csv_entries
+        ],
+        "rows_scanned": 0,
+        "candidate_dirs": 0,
+        "matched_nas_dirs": 0,
+        "mode": "full_walk",
+    }
+
+    if not csv_entries or not FILM_ROOT.exists():
+        return [], meta
+
+    anchors = _parse_anchors(PATH_ANCHOR)
+    film_root_name = FILM_ROOT.name.lower()
+    candidate_rel_dirs: set[str] = set()
+
+    for entry in csv_entries:
+        csv_path: Path = entry["path"]
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                first_line = fh.readline()
+                if not first_line:
+                    continue
+                delim = _detect_csv_delimiter(first_line)
+                fh.seek(0)
+                reader = csv.reader(fh, delimiter=delim)
+                headers = next(reader, None)
+                if not headers:
+                    continue
+
+                norm_headers = [h.strip().lower() for h in headers]
+
+                def find_col(names: tuple[str, ...]) -> int:
+                    for n in names:
+                        if n in norm_headers:
+                            return norm_headers.index(n)
+                    for idx, h in enumerate(norm_headers):
+                        if any(n in h for n in names):
+                            return idx
+                    return -1
+
+                path_idx = find_col(("full path", "full_path", "filepath", "path"))
+                folder_idx = find_col(("folder", "directory", "parent", "dir"))
+                name_idx = find_col(("filename", "file name", "name"))
+                type_idx = find_col(("type", "kind", "is directory", "is_dir"))
+
+                if path_idx == -1 and folder_idx == -1 and name_idx == -1:
+                    continue
+
+                for row in reader:
+                    meta["rows_scanned"] += 1
+                    raw_full = row[path_idx].strip() if path_idx != -1 and path_idx < len(row) else ""
+                    raw_folder = row[folder_idx].strip() if folder_idx != -1 and folder_idx < len(row) else ""
+                    raw_name = row[name_idx].strip() if name_idx != -1 and name_idx < len(row) else ""
+                    raw_type = row[type_idx].strip().lower() if type_idx != -1 and type_idx < len(row) else ""
+
+                    combined = raw_full
+                    if not combined:
+                        if raw_folder and raw_name:
+                            combined = f"{raw_folder.rstrip('/')}/{raw_name}"
+                        else:
+                            combined = raw_folder or raw_name
+                    if not combined:
+                        continue
+
+                    clean = combined.replace("\\", "/")
+                    lower_clean = clean.lower()
+
+                    if CSV_FOLDER_KEYWORD and CSV_FOLDER_KEYWORD not in lower_clean:
+                        continue
+
+                    ext = Path(clean).suffix.lower()
+                    is_dir_row = raw_type in {"dir", "directory", "folder", "1", "true"}
+                    if not is_dir_row and ext and ext not in IMAGE_EXTENSIONS and ext != ".zip":
+                        continue
+
+                    rel_part = ""
+                    for clean_anchor in anchors:
+                        idx = lower_clean.find(clean_anchor.lower())
+                        if idx != -1:
+                            rel_part = clean[idx + len(clean_anchor):].strip("/")
+                            break
+                    if not rel_part:
+                        ymp_match = YMP_YEAR_RE.search(clean)
+                        if ymp_match:
+                            rel_part = ymp_match.group(1).strip("/")
+                    if not rel_part and f"/{film_root_name}/" in lower_clean:
+                        idx = lower_clean.find(f"/{film_root_name}/")
+                        rel_part = clean[idx + len(film_root_name) + 2:].strip("/")
+                    if not rel_part and CSV_FOLDER_KEYWORD and f"/{CSV_FOLDER_KEYWORD}/" in lower_clean:
+                        idx = lower_clean.find(f"/{CSV_FOLDER_KEYWORD}/")
+                        rel_part = clean[idx + len(CSV_FOLDER_KEYWORD) + 2:].strip("/")
+
+                    if not rel_part:
+                        continue
+
+                    if is_dir_row:
+                        candidate_rel_dirs.add(rel_part)
+                    else:
+                        parent_rel = Path(rel_part).parent.as_posix()
+                        if parent_rel == ".":
+                            candidate_rel_dirs.add("")
+                        else:
+                            candidate_rel_dirs.add(parent_rel)
+        except OSError:
+            continue
+
+    meta["candidate_dirs"] = len(candidate_rel_dirs)
+
+    resolved_dirs: list[Path] = []
+    seen_resolved: set[Path] = set()
+    include_root_files = False
+
+    for rel_dir in sorted(candidate_rel_dirs):
+        if rel_dir == "":
+            include_root_files = True
+            continue
+        candidate_path = FILM_ROOT / rel_dir
+        if candidate_path.is_dir():
+            resolved = candidate_path.resolve()
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                resolved_dirs.append(candidate_path)
+
+    if include_root_files and FILM_ROOT.resolve() not in seen_resolved:
+        # Walk FILM_ROOT non-recursively when CSV matched top-level files
+        resolved_dirs.insert(0, FILM_ROOT)
+
+    meta["matched_nas_dirs"] = len(resolved_dirs)
+    if resolved_dirs:
+        meta["mode"] = "csv_accelerated"
+    return resolved_dirs, meta
+
+
 def _save_jpeg_thumb(img: Image.Image, dest: Path) -> bool:
     img = ImageOps.exif_transpose(img)
     if img.mode in ("I;16", "I;16B", "I;16L", "I"):
@@ -226,7 +627,17 @@ def _save_jpeg_thumb(img: Image.Image, dest: Path) -> bool:
     elif img.mode != "RGB":
         img = img.convert("RGB")
     img.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.Resampling.LANCZOS)
-    img.save(dest, format="JPEG", quality=82, optimize=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        img.save(tmp_dest, format="JPEG", quality=82, optimize=True)
+        os.replace(tmp_dest, dest)
+    finally:
+        if tmp_dest.exists():
+            try:
+                tmp_dest.unlink()
+            except OSError:
+                pass
     return True
 
 
@@ -304,7 +715,147 @@ def generate_thumbnail_from_zip(
     return False
 
 
-def run_scan_job(force_thumbs: bool = False) -> None:
+def _collect_file_into_discovered(
+    fpath: Path,
+    lr_index: dict[str, tuple[int, str]],
+    discovered: list[dict[str, Any]],
+    seen_rel_paths: set[str],
+) -> None:
+    ext = fpath.suffix.lower()
+    rel_from_root = fpath.relative_to(FILM_ROOT).as_posix()
+    if not is_film_scan_relpath(rel_from_root):
+        return
+
+    if ext == ".zip":
+        roll_name = fpath.parent.relative_to(FILM_ROOT).as_posix()
+        if roll_name == ".":
+            roll_name = fpath.stem
+        try:
+            zip_mtime = int(fpath.stat().st_mtime)
+            with zipfile.ZipFile(fpath, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir() or is_ignored_name(info.filename):
+                        continue
+                    m_ext = Path(info.filename).suffix.lower()
+                    if m_ext not in IMAGE_EXTENSIONS:
+                        continue
+                    rel_key = f"{rel_from_root}!{info.filename}"
+                    if rel_key in seen_rel_paths:
+                        continue
+                    seen_rel_paths.add(rel_key)
+                    member_name = Path(info.filename).name
+                    zip_dir_rel = fpath.parent.relative_to(FILM_ROOT).as_posix()
+                    cand_a = (
+                        f"{zip_dir_rel}/{member_name}"
+                        if zip_dir_rel != "."
+                        else member_name
+                    )
+                    cand_b = (
+                        f"{zip_dir_rel}/{fpath.stem}/{info.filename}"
+                        if zip_dir_rel != "."
+                        else f"{fpath.stem}/{info.filename}"
+                    )
+                    norm_a = normalize_path(cand_a, PATH_ANCHOR)
+                    norm_b = normalize_path(cand_b, PATH_ANCHOR)
+                    match = lr_index.get(norm_a) or lr_index.get(norm_b)
+                    lr_status = (
+                        ("exported" if match[0] > 0 else "imported")
+                        if match
+                        else "unimported"
+                    )
+                    discovered.append(
+                        {
+                            "roll_name": roll_name,
+                            "filename": member_name,
+                            "rel_path": rel_key,
+                            "normalized_path": norm_a,
+                            "ext": m_ext,
+                            "size_bytes": info.file_size,
+                            "mtime": zip_mtime,
+                            "in_zip": 1,
+                            "zip_path": str(fpath),
+                            "zip_member": info.filename,
+                            "src_path": str(fpath),
+                            "thumb_hash": hashlib.md5(
+                                rel_key.encode("utf-8")
+                            ).hexdigest(),
+                            "lr_status": lr_status,
+                            "lr_catalog": match[1] if match else "",
+                            "export_count": match[0] if match else 0,
+                        }
+                    )
+        except (zipfile.BadZipFile, OSError):
+            return
+        return
+
+    if ext not in IMAGE_EXTENSIONS or rel_from_root in seen_rel_paths:
+        return
+    seen_rel_paths.add(rel_from_root)
+
+    roll_name = fpath.parent.relative_to(FILM_ROOT).as_posix()
+    if roll_name == ".":
+        roll_name = "(Root)"
+
+    norm = normalize_path(str(fpath), PATH_ANCHOR)
+    if norm == str(fpath).lstrip("/").lower():
+        norm = rel_from_root.lower()
+
+    match = lr_index.get(norm)
+    lr_status = (
+        ("exported" if match[0] > 0 else "imported")
+        if match
+        else "unimported"
+    )
+    stat = fpath.stat()
+    discovered.append(
+        {
+            "roll_name": roll_name,
+            "filename": fpath.name,
+            "rel_path": rel_from_root,
+            "normalized_path": norm,
+            "ext": ext,
+            "size_bytes": stat.st_size,
+            "mtime": int(stat.st_mtime),
+            "in_zip": 0,
+            "zip_path": "",
+            "zip_member": "",
+            "src_path": str(fpath),
+            "thumb_hash": hashlib.md5(
+                rel_from_root.encode("utf-8")
+            ).hexdigest(),
+            "lr_status": lr_status,
+            "lr_catalog": match[1] if match else "",
+            "export_count": match[0] if match else 0,
+        }
+    )
+
+
+def _ensure_thumbnail(
+    thumb_hash: str,
+    src_path: Path,
+    ext: str,
+    in_zip: int,
+    zip_path: str,
+    zip_member: str,
+    force: bool = False,
+) -> bool:
+    thumb_file = THUMBS_DIR / f"{thumb_hash}.jpg"
+    if not force and thumb_file.exists():
+        return True
+    lock = _get_thumb_lock(thumb_hash)
+    with lock:
+        if not force and thumb_file.exists():
+            return True
+        if in_zip:
+            ok = generate_thumbnail_from_zip(
+                Path(zip_path), zip_member, ext, thumb_file
+            )
+        else:
+            ok = generate_thumbnail_from_file(src_path, ext, thumb_file)
+        return bool(ok and thumb_file.exists())
+
+
+def run_scan_job(force_thumbs: bool = False, use_csv: bool = True) -> None:
     if not scan_lock.acquire(blocking=False):
         return
 
@@ -317,156 +868,90 @@ def run_scan_job(force_thumbs: bool = False) -> None:
                 "total": 0,
                 "current_file": "",
                 "last_error": None,
+                "scan_mode": "full_walk",
+                "csv_matched_dirs": 0,
+                "matched_film_roots": [],
             }
         )
 
         lr_index, catalog_meta = load_lightroom_catalogs()
 
-        scan_state["phase"] = "walking_filesystem"
-        discovered: list[dict[str, Any]] = []
-
         if not FILM_ROOT.exists():
             raise FileNotFoundError(f"FILM_ROOT does not exist: {FILM_ROOT}")
 
-        for root, dirs, files in os.walk(FILM_ROOT):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__MACOSX")
-            root_path = Path(root)
+        target_dirs: list[Path] = []
+        csv_meta: dict[str, Any] = {
+            "csv_files": [],
+            "rows_scanned": 0,
+            "candidate_dirs": 0,
+            "matched_nas_dirs": 0,
+            "mode": "full_walk",
+        }
+        if use_csv:
+            scan_state["phase"] = "reading_offline_csv"
+            target_dirs, csv_meta = resolve_csv_target_dirs()
 
-            for fname in sorted(files):
-                if is_ignored_name(fname):
-                    continue
-                fpath = root_path / fname
-                ext = fpath.suffix.lower()
-                rel_from_root = fpath.relative_to(FILM_ROOT).as_posix()
-
-                if ext == ".zip":
-                    roll_name = fpath.parent.relative_to(FILM_ROOT).as_posix()
-                    if roll_name == ".":
-                        roll_name = fpath.stem
-                    try:
-                        with zipfile.ZipFile(fpath, "r") as zf:
-                            for info in zf.infolist():
-                                if info.is_dir() or is_ignored_name(info.filename):
-                                    continue
-                                m_ext = Path(info.filename).suffix.lower()
-                                if m_ext not in IMAGE_EXTENSIONS:
-                                    continue
-                                member_name = Path(info.filename).name
-                                zip_dir_rel = fpath.parent.relative_to(FILM_ROOT).as_posix()
-                                cand_a = (
-                                    f"{zip_dir_rel}/{member_name}"
-                                    if zip_dir_rel != "."
-                                    else member_name
-                                )
-                                cand_b = (
-                                    f"{zip_dir_rel}/{fpath.stem}/{info.filename}"
-                                    if zip_dir_rel != "."
-                                    else f"{fpath.stem}/{info.filename}"
-                                )
-                                norm_a = normalize_path(cand_a, PATH_ANCHOR)
-                                norm_b = normalize_path(cand_b, PATH_ANCHOR)
-                                match = lr_index.get(norm_a) or lr_index.get(norm_b)
-                                lr_status = (
-                                    ("exported" if match[0] > 0 else "imported")
-                                    if match
-                                    else "unimported"
-                                )
-                                rel_key = f"{rel_from_root}!{info.filename}"
-                                discovered.append(
-                                    {
-                                        "roll_name": roll_name,
-                                        "filename": member_name,
-                                        "rel_path": rel_key,
-                                        "normalized_path": norm_a,
-                                        "ext": m_ext,
-                                        "size_bytes": info.file_size,
-                                        "mtime": int(fpath.stat().st_mtime),
-                                        "in_zip": 1,
-                                        "zip_path": str(fpath),
-                                        "zip_member": info.filename,
-                                        "src_path": str(fpath),
-                                        "thumb_hash": hashlib.md5(
-                                            rel_key.encode("utf-8")
-                                        ).hexdigest(),
-                                        "lr_status": lr_status,
-                                        "lr_catalog": match[1] if match else "",
-                                        "export_count": match[0] if match else 0,
-                                    }
-                                )
-                    except zipfile.BadZipFile:
-                        continue
-                    continue
-
-                if ext not in IMAGE_EXTENSIONS:
-                    continue
-
-                roll_name = fpath.parent.relative_to(FILM_ROOT).as_posix()
-                if roll_name == ".":
-                    roll_name = "(Root)"
-
-                norm = normalize_path(str(fpath), PATH_ANCHOR)
-                if norm == str(fpath).lstrip("/").lower():
-                    norm = rel_from_root.lower()
-
-                match = lr_index.get(norm)
-                lr_status = (
-                    ("exported" if match[0] > 0 else "imported")
-                    if match
-                    else "unimported"
-                )
-                stat = fpath.stat()
-                discovered.append(
-                    {
-                        "roll_name": roll_name,
-                        "filename": fname,
-                        "rel_path": rel_from_root,
-                        "normalized_path": norm,
-                        "ext": ext,
-                        "size_bytes": stat.st_size,
-                        "mtime": int(stat.st_mtime),
-                        "in_zip": 0,
-                        "zip_path": "",
-                        "zip_member": "",
-                        "src_path": str(fpath),
-                        "thumb_hash": hashlib.md5(
-                            rel_from_root.encode("utf-8")
-                        ).hexdigest(),
-                        "lr_status": lr_status,
-                        "lr_catalog": match[1] if match else "",
-                        "export_count": match[0] if match else 0,
-                    }
-                )
-
-        scan_state["phase"] = "caching_thumbnails"
-        scan_state["total"] = len(discovered)
-
-        for idx, item in enumerate(discovered, start=1):
-            scan_state["processed"] = idx
-            scan_state["current_file"] = item["rel_path"]
-            thumb_file = THUMBS_DIR / f"{item['thumb_hash']}.jpg"
-            if force_thumbs or not thumb_file.exists():
-                if item["in_zip"]:
-                    ok = generate_thumbnail_from_zip(
-                        Path(item["zip_path"]),
-                        item["zip_member"],
-                        item["ext"],
-                        thumb_file,
-                    )
-                else:
-                    ok = generate_thumbnail_from_file(
-                        Path(item["src_path"]),
-                        item["ext"],
-                        thumb_file,
-                    )
-                item["thumb_ready"] = 1 if ok and thumb_file.exists() else 0
+        if target_dirs:
+            scan_state["scan_mode"] = csv_meta["mode"]
+            scan_state["csv_matched_dirs"] = len(target_dirs)
+            walk_roots = target_dirs
+            scan_state["matched_film_roots"] = [
+                d.relative_to(FILM_ROOT).as_posix() if d != FILM_ROOT else "."
+                for d in target_dirs[:25]
+            ]
+        else:
+            scan_state["phase"] = "locating_film_folders"
+            film_dirs = find_film_root_dirs(max_depth=4)
+            if film_dirs:
+                walk_roots = film_dirs
+                scan_state["scan_mode"] = "film_dir_pruned"
+                scan_state["matched_film_roots"] = [
+                    d.relative_to(FILM_ROOT).as_posix() if d != FILM_ROOT else "."
+                    for d in film_dirs[:25]
+                ]
             else:
-                item["thumb_ready"] = 1
+                walk_roots = [FILM_ROOT]
+                scan_state["scan_mode"] = "full_walk"
 
+        scan_state["phase"] = "walking_filesystem"
+
+        discovered: list[dict[str, Any]] = []
+        seen_rel_paths: set[str] = set()
+
+        for walk_root in walk_roots:
+            scan_state["current_file"] = str(walk_root)
+            if target_dirs and walk_root == FILM_ROOT:
+                try:
+                    children = sorted(walk_root.iterdir())
+                except OSError:
+                    children = []
+                for child in children:
+                    if child.is_file() and not is_ignored_name(child.name):
+                        _collect_file_into_discovered(
+                            child, lr_index, discovered, seen_rel_paths
+                        )
+                continue
+
+            for root, _dirs, files in _walk_safe(walk_root):
+                root_path = Path(root)
+                scan_state["current_file"] = root
+                for fname in sorted(files):
+                    if is_ignored_name(fname):
+                        continue
+                    _collect_file_into_discovered(
+                        root_path / fname, lr_index, discovered, seen_rel_paths
+                    )
+                scan_state["processed"] = len(discovered)
+
+        # Commit rolls & files to SQLite immediately BEFORE thumbnailing so the UI
+        # can show rolls & start serving on-demand thumbnails right away.
         scan_state["phase"] = "updating_index"
         now_ts = int(time.time())
 
         rolls_agg: dict[str, dict[str, Any]] = {}
         for item in discovered:
+            thumb_file = THUMBS_DIR / f"{item['thumb_hash']}.jpg"
+            item["thumb_ready"] = 1 if (not force_thumbs and thumb_file.exists()) else 0
             rname = item["roll_name"]
             agg = rolls_agg.setdefault(
                 rname,
@@ -491,6 +976,7 @@ def run_scan_job(force_thumbs: bool = False) -> None:
             if not agg["cover_thumb"] and item["thumb_ready"]:
                 agg["cover_thumb"] = f"{item['thumb_hash']}.jpg"
 
+        roll_ids: dict[str, int] = {}
         with get_db() as conn:
             conn.execute("DELETE FROM files")
             conn.execute("DELETE FROM rolls")
@@ -511,7 +997,14 @@ def run_scan_job(force_thumbs: bool = False) -> None:
                     ),
                 )
 
-            roll_ids: dict[str, int] = {}
+            conn.execute(
+                """
+                INSERT INTO scan_meta (key, value) VALUES ('csv_meta', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(csv_meta),),
+            )
+
             for rname, agg in sorted(rolls_agg.items()):
                 cur = conn.execute(
                     """
@@ -566,8 +1059,50 @@ def run_scan_job(force_thumbs: bool = False) -> None:
             )
             conn.commit()
 
+        # Background pre-caching of remaining thumbnails (prioritizing gaps first)
+        status_priority = {"unimported": 0, "imported": 1, "exported": 2}
+        pending_thumbs = [
+            item for item in discovered if item["thumb_ready"] == 0
+        ]
+        pending_thumbs.sort(
+            key=lambda x: (status_priority.get(x["lr_status"], 2), x["roll_name"], x["filename"])
+        )
+
+        scan_state["phase"] = "caching_thumbnails"
+        scan_state["total"] = len(pending_thumbs)
+        scan_state["processed"] = 0
+
+        ready_batch: list[tuple[str, int]] = []
+        for idx, item in enumerate(pending_thumbs, start=1):
+            scan_state["processed"] = idx
+            scan_state["current_file"] = item["rel_path"]
+            ok = _ensure_thumbnail(
+                thumb_hash=item["thumb_hash"],
+                src_path=Path(item["src_path"]),
+                ext=item["ext"],
+                in_zip=item["in_zip"],
+                zip_path=item["zip_path"],
+                zip_member=item["zip_member"],
+                force=force_thumbs,
+            )
+            if ok:
+                ready_batch.append((item["thumb_hash"], roll_ids[item["roll_name"]]))
+            if len(ready_batch) >= 25 or idx == len(pending_thumbs):
+                if ready_batch:
+                    with get_db() as conn:
+                        conn.executemany(
+                            "UPDATE files SET thumb_ready = 1 WHERE thumb_hash = ?",
+                            [(th,) for th, _ in ready_batch],
+                        )
+                        conn.executemany(
+                            "UPDATE rolls SET cover_thumb = ? WHERE id = ? AND cover_thumb = ''",
+                            [(f"{th}.jpg", rid) for th, rid in ready_batch],
+                        )
+                        conn.commit()
+                    ready_batch.clear()
+
         scan_state["phase"] = "complete"
-        scan_state["last_finished_at"] = now_ts
+        scan_state["last_finished_at"] = int(time.time())
     except Exception as exc:
         scan_state["phase"] = "error"
         scan_state["last_error"] = str(exc)
@@ -576,10 +1111,12 @@ def run_scan_job(force_thumbs: bool = False) -> None:
         scan_lock.release()
 
 
-def trigger_background_scan(force_thumbs: bool = False) -> bool:
+def trigger_background_scan(force_thumbs: bool = False, use_csv: bool = True) -> bool:
     if scan_state["running"]:
         return False
-    thread = threading.Thread(target=run_scan_job, args=(force_thumbs,), daemon=True)
+    thread = threading.Thread(
+        target=run_scan_job, args=(force_thumbs, use_csv), daemon=True
+    )
     thread.start()
     return True
 
@@ -588,7 +1125,7 @@ def trigger_background_scan(force_thumbs: bool = False) -> bool:
 async def lifespan(_app: FastAPI):
     init_db()
     if SCAN_ON_STARTUP:
-        trigger_background_scan(force_thumbs=False)
+        trigger_background_scan(force_thumbs=False, use_csv=True)
     yield
 
 
@@ -611,7 +1148,41 @@ def serve_thumb(thumb_name: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Invalid thumbnail identifier")
     target = THUMBS_DIR / thumb_name
     if not target.exists():
-        raise HTTPException(status_code=404, detail="Thumbnail not cached")
+        thumb_hash = thumb_name[:-4]
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT roll_id, rel_path, ext, in_zip, zip_path, zip_member
+                FROM files
+                WHERE thumb_hash = ?
+                LIMIT 1
+                """,
+                (thumb_hash,),
+            ).fetchone()
+        if row:
+            ok = _ensure_thumbnail(
+                thumb_hash=thumb_hash,
+                src_path=FILM_ROOT / row["rel_path"],
+                ext=row["ext"],
+                in_zip=int(row["in_zip"]),
+                zip_path=row["zip_path"],
+                zip_member=row["zip_member"],
+                force=False,
+            )
+            if ok:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE files SET thumb_ready = 1 WHERE thumb_hash = ?",
+                        (thumb_hash,),
+                    )
+                    conn.execute(
+                        "UPDATE rolls SET cover_thumb = ? WHERE id = ? AND cover_thumb = ''",
+                        (thumb_name, row["roll_id"]),
+                    )
+                    conn.commit()
+
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not available")
     return FileResponse(
         target,
         media_type="image/jpeg",
@@ -625,9 +1196,210 @@ def get_scan_status() -> dict[str, Any]:
 
 
 @app.post("/api/scan")
-def start_scan(force_thumbs: bool = Query(False)) -> dict[str, Any]:
-    started = trigger_background_scan(force_thumbs=force_thumbs)
+def start_scan(
+    force_thumbs: bool = Query(False),
+    use_csv: bool = Query(True),
+) -> dict[str, Any]:
+    started = trigger_background_scan(force_thumbs=force_thumbs, use_csv=use_csv)
     return {"started": started, "status": dict(scan_state)}
+
+
+@app.get("/api/offline-csv")
+def get_offline_csv_list() -> dict[str, Any]:
+    entries = list_offline_csv_paths()
+    return {
+        "files": [
+            {
+                "name": e["name"],
+                "source": e["source"],
+                "size_bytes": e["size_bytes"],
+                "mtime": e["mtime"],
+            }
+            for e in entries
+        ]
+    }
+
+
+async def _stream_request_to_file(request: Request, dest: Path) -> int:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.uploading")
+    total_bytes = 0
+    try:
+        with tmp_dest.open("wb") as fh:
+            async for chunk in request.stream():
+                if chunk:
+                    fh.write(chunk)
+                    total_bytes += len(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file payload is empty")
+        os.replace(tmp_dest, dest)
+        return total_bytes
+    except HTTPException:
+        if tmp_dest.exists():
+            tmp_dest.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        if tmp_dest.exists():
+            tmp_dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed to write file: {exc}") from exc
+
+
+@app.post("/api/offline-csv")
+async def upload_offline_csv(
+    request: Request,
+    filename: str = Query("offline_files.csv"),
+) -> dict[str, Any]:
+    safe_name = Path(filename).name.strip()
+    if not safe_name or not CSV_NAME_RE.match(safe_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename. Upload a .csv, .tsv, or .txt Offline Files export.",
+        )
+    dest = CACHE_CSV_DIR / safe_name
+    total_bytes = await _stream_request_to_file(request, dest)
+    return {
+        "saved": safe_name,
+        "size_bytes": total_bytes,
+        "files": get_offline_csv_list()["files"],
+    }
+
+
+@app.delete("/api/offline-csv/{filename}")
+def delete_uploaded_csv(filename: str) -> dict[str, Any]:
+    safe_name = Path(filename).name.strip()
+    if not safe_name or not CSV_NAME_RE.match(safe_name):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    target = CACHE_CSV_DIR / safe_name
+    if target.exists() and target.is_file():
+        target.unlink()
+    return {"files": get_offline_csv_list()["files"]}
+
+
+@app.get("/api/catalogs")
+def get_uploaded_catalogs() -> dict[str, Any]:
+    return {"files": list_uploaded_catalogs()}
+
+
+@app.post("/api/catalogs")
+async def upload_catalog(
+    request: Request,
+    filename: str = Query("catalog.lrcat"),
+) -> dict[str, Any]:
+    safe_name = Path(filename).name.strip()
+    if not safe_name or not LRCAT_NAME_RE.match(safe_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename. Upload a Lightroom Classic .lrcat file.",
+        )
+    dest = CACHE_CATALOG_DIR / safe_name
+    total_bytes = await _stream_request_to_file(request, dest)
+    return {
+        "saved": safe_name,
+        "size_bytes": total_bytes,
+        "files": list_uploaded_catalogs(),
+    }
+
+
+@app.delete("/api/catalogs/{filename}")
+def delete_uploaded_catalog(filename: str) -> dict[str, Any]:
+    safe_name = Path(filename).name.strip()
+    if not safe_name or not LRCAT_NAME_RE.match(safe_name):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    target = CACHE_CATALOG_DIR / safe_name
+    if target.exists() and target.is_file():
+        target.unlink()
+    return {"files": list_uploaded_catalogs()}
+
+
+def _upsert_flag_rows(
+    conn: sqlite3.Connection,
+    rel_paths: list[str],
+    user_checked: bool | None,
+    needs_edit: bool | None,
+) -> list[dict[str, Any]]:
+    now_ts = int(time.time())
+    updated: list[dict[str, Any]] = []
+    for rel_path in rel_paths:
+        existing = conn.execute(
+            "SELECT user_checked, needs_edit FROM file_flags WHERE rel_path = ?",
+            (rel_path,),
+        ).fetchone()
+        cur_checked = bool(existing["user_checked"]) if existing else False
+        cur_edit = bool(existing["needs_edit"]) if existing else False
+
+        next_checked = cur_checked if user_checked is None else bool(user_checked)
+        next_edit = cur_edit if needs_edit is None else bool(needs_edit)
+
+        # Keep "Needs Photo Edit" strictly distinct from "Checked (confirmed exported)"
+        if needs_edit is True:
+            next_checked = False
+        elif user_checked is True:
+            next_edit = False
+
+        if not next_checked and not next_edit:
+            conn.execute("DELETE FROM file_flags WHERE rel_path = ?", (rel_path,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO file_flags (rel_path, user_checked, needs_edit, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    user_checked = excluded.user_checked,
+                    needs_edit = excluded.needs_edit,
+                    updated_at = excluded.updated_at
+                """,
+                (rel_path, 1 if next_checked else 0, 1 if next_edit else 0, now_ts),
+            )
+        updated.append(
+            {
+                "rel_path": rel_path,
+                "user_checked": next_checked,
+                "needs_edit": next_edit,
+            }
+        )
+    conn.commit()
+    return updated
+
+
+@app.post("/api/files/{file_id}/flags")
+def update_file_flags(
+    file_id: int,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, rel_path FROM files WHERE id = ?", (file_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="File not found")
+        res = _upsert_flag_rows(
+            conn,
+            [row["rel_path"]],
+            payload.get("user_checked") if "user_checked" in payload else None,
+            payload.get("needs_edit") if "needs_edit" in payload else None,
+        )
+    return {"id": file_id, **res[0]}
+
+
+@app.post("/api/rolls/{roll_id}/flags")
+def update_roll_flags(
+    roll_id: int,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT rel_path FROM files WHERE roll_id = ?", (roll_id,)
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Roll not found or empty")
+        rel_paths = [r["rel_path"] for r in rows]
+        _upsert_flag_rows(
+            conn,
+            rel_paths,
+            payload.get("user_checked") if "user_checked" in payload else None,
+            payload.get("needs_edit") if "needs_edit" in payload else None,
+        )
+    return {"roll_id": roll_id, "updated_count": len(rel_paths)}
 
 
 @app.get("/api/audit/summary")
@@ -637,12 +1409,15 @@ def get_audit_summary() -> dict[str, Any]:
             """
             SELECT
                 COUNT(*) AS total_files,
-                COALESCE(SUM(CASE WHEN lr_status = 'exported' THEN 1 ELSE 0 END), 0) AS exported,
-                COALESCE(SUM(CASE WHEN lr_status = 'imported' THEN 1 ELSE 0 END), 0) AS imported,
-                COALESCE(SUM(CASE WHEN lr_status = 'unimported' THEN 1 ELSE 0 END), 0) AS unimported,
-                COALESCE(SUM(CASE WHEN in_zip = 1 THEN 1 ELSE 0 END), 0) AS in_zip,
-                COALESCE(SUM(size_bytes), 0) AS total_bytes
-            FROM files
+                COALESCE(SUM(CASE WHEN f.lr_status = 'exported' THEN 1 ELSE 0 END), 0) AS exported,
+                COALESCE(SUM(CASE WHEN f.lr_status = 'imported' THEN 1 ELSE 0 END), 0) AS imported,
+                COALESCE(SUM(CASE WHEN f.lr_status = 'unimported' THEN 1 ELSE 0 END), 0) AS unimported,
+                COALESCE(SUM(CASE WHEN f.in_zip = 1 THEN 1 ELSE 0 END), 0) AS in_zip,
+                COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 1 THEN 1 ELSE 0 END), 0) AS checked_count,
+                COALESCE(SUM(CASE WHEN COALESCE(ff.needs_edit, 0) = 1 THEN 1 ELSE 0 END), 0) AS needs_edit_count,
+                COALESCE(SUM(f.size_bytes), 0) AS total_bytes
+            FROM files f
+            LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
             """
         ).fetchone()
         roll_count = conn.execute("SELECT COUNT(*) AS cnt FROM rolls").fetchone()["cnt"]
@@ -652,6 +1427,11 @@ def get_audit_summary() -> dict[str, Any]:
                 "SELECT filename, file_count, exported_count, mtime, error FROM catalogs ORDER BY filename"
             ).fetchall()
         ]
+        meta_row = conn.execute(
+            "SELECT value FROM scan_meta WHERE key = 'csv_meta'"
+        ).fetchone()
+        csv_meta = json.loads(meta_row["value"]) if meta_row else None
+
     return {
         "total_rolls": roll_count,
         "total_files": totals["total_files"],
@@ -659,9 +1439,15 @@ def get_audit_summary() -> dict[str, Any]:
         "imported": totals["imported"],
         "unimported": totals["unimported"],
         "in_zip": totals["in_zip"],
+        "checked_count": totals["checked_count"],
+        "needs_edit_count": totals["needs_edit_count"],
         "total_bytes": totals["total_bytes"],
         "catalogs": catalogs,
+        "uploaded_catalogs": list_uploaded_catalogs(),
+        "offline_csv": get_offline_csv_list()["files"],
+        "csv_meta": csv_meta,
         "scan": dict(scan_state),
+        "diagnostics": get_film_root_diagnostics(),
     }
 
 
@@ -669,32 +1455,58 @@ def get_audit_summary() -> dict[str, Any]:
 def list_rolls(
     status: str = Query("all"),
     q: str = Query(""),
+    hide_checked: bool = Query(False),
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
+    where_clauses: list[str] = []
+    having_clauses: list[str] = []
     params: list[Any] = []
 
-    if status == "unimported":
-        clauses.append("unimported_count > 0")
-    elif status == "imported":
-        clauses.append("imported_count > 0")
-    elif status == "exported":
-        clauses.append("exported_count > 0")
-    elif status == "zip":
-        clauses.append("zip_count > 0")
-
     if q.strip():
-        clauses.append("roll_name LIKE ?")
+        where_clauses.append("r.roll_name LIKE ?")
         params.append(f"%{q.strip()}%")
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    if status == "unimported":
+        where_clauses.append("r.unimported_count > 0")
+    elif status == "imported":
+        where_clauses.append("r.imported_count > 0")
+    elif status == "exported":
+        where_clauses.append("r.exported_count > 0")
+    elif status == "zip":
+        where_clauses.append("r.zip_count > 0")
+    elif status == "needs_edit":
+        having_clauses.append("needs_edit_count > 0")
+    elif status == "checked":
+        having_clauses.append("checked_count > 0")
+
+    if hide_checked:
+        having_clauses.append("visible_files_count > 0")
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
+
     with get_db() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, roll_name, total_files, exported_count, imported_count,
-                   unimported_count, zip_count, cover_thumb, updated_at
-            FROM rolls
+            SELECT
+                r.id,
+                r.roll_name,
+                r.total_files,
+                r.exported_count,
+                r.imported_count,
+                r.unimported_count,
+                r.zip_count,
+                r.cover_thumb,
+                r.updated_at,
+                COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 1 THEN 1 ELSE 0 END), 0) AS checked_count,
+                COALESCE(SUM(CASE WHEN COALESCE(ff.needs_edit, 0) = 1 THEN 1 ELSE 0 END), 0) AS needs_edit_count,
+                COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 0 THEN 1 ELSE 0 END), 0) AS visible_files_count
+            FROM rolls r
+            LEFT JOIN files f ON f.roll_id = r.id
+            LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
             {where_sql}
-            ORDER BY roll_name DESC
+            GROUP BY r.id
+            {having_sql}
+            ORDER BY r.roll_name DESC
             """,
             params,
         ).fetchall()
@@ -706,30 +1518,43 @@ def list_roll_files(
     roll_id: int,
     status: str = Query("all"),
     q: str = Query(""),
+    hide_checked: bool = Query(False),
 ) -> list[dict[str, Any]]:
-    clauses = ["roll_id = ?"]
+    clauses = ["f.roll_id = ?"]
     params: list[Any] = [roll_id]
 
     if status in ("exported", "imported", "unimported"):
-        clauses.append("lr_status = ?")
+        clauses.append("f.lr_status = ?")
         params.append(status)
     elif status == "zip":
-        clauses.append("in_zip = 1")
+        clauses.append("f.in_zip = 1")
+    elif status == "needs_edit":
+        clauses.append("COALESCE(ff.needs_edit, 0) = 1")
+    elif status == "checked":
+        clauses.append("COALESCE(ff.user_checked, 0) = 1")
+
+    if hide_checked:
+        clauses.append("COALESCE(ff.user_checked, 0) = 0")
 
     if q.strip():
-        clauses.append("(filename LIKE ? OR rel_path LIKE ?)")
+        clauses.append("(f.filename LIKE ? OR f.rel_path LIKE ?)")
         like = f"%{q.strip()}%"
         params.extend([like, like])
 
     with get_db() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, roll_id, roll_name, filename, rel_path, normalized_path,
-                   ext, size_bytes, mtime, in_zip, zip_member, thumb_hash,
-                   thumb_ready, lr_status, lr_catalog, export_count
-            FROM files
+            SELECT
+                f.id, f.roll_id, f.roll_name, f.filename, f.rel_path,
+                f.normalized_path, f.ext, f.size_bytes, f.mtime, f.in_zip,
+                f.zip_member, f.thumb_hash, f.thumb_ready, f.lr_status,
+                f.lr_catalog, f.export_count,
+                COALESCE(ff.user_checked, 0) AS user_checked,
+                COALESCE(ff.needs_edit, 0) AS needs_edit
+            FROM files f
+            LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
             WHERE {' AND '.join(clauses)}
-            ORDER BY filename ASC
+            ORDER BY f.filename ASC
             """,
             params,
         ).fetchall()
@@ -739,14 +1564,23 @@ def list_roll_files(
 @app.get("/api/export/report.csv")
 def export_csv(only_gaps: bool = Query(True)) -> StreamingResponse:
     with get_db() as conn:
-        where_sql = "WHERE lr_status != 'exported'" if only_gaps else ""
+        where_sql = (
+            "WHERE (f.lr_status != 'exported' AND COALESCE(ff.user_checked, 0) = 0) "
+            "OR COALESCE(ff.needs_edit, 0) = 1"
+            if only_gaps
+            else ""
+        )
         rows = conn.execute(
             f"""
-            SELECT roll_name, filename, rel_path, normalized_path,
-                   in_zip, size_bytes, lr_status, export_count, lr_catalog
-            FROM files
+            SELECT
+                f.roll_name, f.filename, f.rel_path, f.normalized_path,
+                f.in_zip, f.size_bytes, f.lr_status, f.export_count, f.lr_catalog,
+                COALESCE(ff.user_checked, 0) AS user_checked,
+                COALESCE(ff.needs_edit, 0) AS needs_edit
+            FROM files f
+            LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
             {where_sql}
-            ORDER BY roll_name ASC, filename ASC
+            ORDER BY f.roll_name ASC, f.filename ASC
             """
         ).fetchall()
 
@@ -761,6 +1595,8 @@ def export_csv(only_gaps: bool = Query(True)) -> StreamingResponse:
             "in_zip",
             "size_bytes",
             "lr_status",
+            "user_checked",
+            "needs_photo_edit",
             "export_count",
             "lr_catalog",
         ]
@@ -775,6 +1611,8 @@ def export_csv(only_gaps: bool = Query(True)) -> StreamingResponse:
                 bool(r["in_zip"]),
                 r["size_bytes"],
                 r["lr_status"],
+                bool(r["user_checked"]),
+                bool(r["needs_edit"]),
                 r["export_count"],
                 r["lr_catalog"],
             ]

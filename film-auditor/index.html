@@ -33,7 +33,7 @@
         Film Auditor
       </a>
 
-      <nav class="hidden md:flex items-center gap-5 text-xs text-[#6B6A66] dark:text-[#969590]">
+      <nav class="hidden md:flex items-center gap-4 text-xs text-[#6B6A66] dark:text-[#969590]">
         <template x-for="tab in filterTabs" :key="tab.id">
           <button @click="setFilter(tab.id)"
                   :class="statusFilter === tab.id ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]' : 'hover:text-[#181816] dark:hover:text-white'"
@@ -47,7 +47,7 @@
                 class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
           Redo Setup
         </button>
-        <button @click="triggerScan(false)" :disabled="summary.scan.running"
+        <button @click="triggerScan(false, true)" :disabled="summary.scan.running"
                 class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer">
           <span x-show="!summary.scan.running">Rescan</span>
           <span x-show="summary.scan.running" x-text="summary.scan.processed + '/' + (summary.scan.total || '?')"></span>
@@ -68,7 +68,7 @@
   <main class="max-w-[1440px] mx-auto px-5 py-4">
     <!-- Quiet Utility Bar -->
     <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E5E5E2] dark:border-[#242422]">
-      <div class="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
+      <div class="flex flex-wrap items-center gap-2.5 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
         <span x-text="summary.total_rolls + ' rolls'"></span>
         <span>·</span>
         <span x-text="summary.total_files + ' frames'"></span>
@@ -78,13 +78,52 @@
         <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="summary.imported + ' imported'"></span>
         <span>·</span>
         <span class="text-[#B91C1C] dark:text-[#F87171]" x-text="summary.unimported + ' unimported'"></span>
+        <template x-if="(summary.needs_edit_count || 0) > 0">
+          <span>· <span class="text-[#D95D24]" x-text="summary.needs_edit_count + ' needs edit'"></span></span>
+        </template>
+        <template x-if="(summary.checked_count || 0) > 0">
+          <span>· <span class="text-[#15803D] dark:text-[#4ADE80]" x-text="summary.checked_count + ' checked'"></span></span>
+        </template>
+        <template x-if="summary.csv_meta && summary.csv_meta.mode === 'csv_accelerated'">
+          <span>· <span x-text="'CSV fast index (' + summary.csv_meta.matched_nas_dirs + ' dirs)'"></span></span>
+        </template>
         <span>·</span>
         <a href="/api/export/report.csv?only_gaps=true" class="underline underline-offset-2 hover:text-[#181816] dark:hover:text-white">CSV gaps</a>
       </div>
 
-      <input type="search" x-model.debounce.200ms="searchQuery" @input="loadRolls()"
-             placeholder="Filter rolls or files..."
-             class="w-full sm:w-56 px-2.5 py-1 text-xs bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]" />
+      <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+        <label class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
+          <span x-text="uploadingCsv ? ('Uploading ' + uploadPct + '%') : ('Upload CSV' + ((summary.offline_csv || []).length ? ' (' + summary.offline_csv.length + ')' : ''))"></span>
+          <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
+        </label>
+
+        <button @click="toggleHideChecked()"
+                :class="hideChecked ? 'bg-[#15803D] text-white border-[#15803D]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2]'"
+                class="px-2.5 py-1 text-[11px] font-medium border rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
+          <span x-text="'Hide Checked' + (summary.checked_count ? ' (' + summary.checked_count + ')' : '')"></span>
+        </button>
+
+        <input type="search" x-model.debounce.200ms="searchQuery" @input="loadRolls()"
+               placeholder="Filter rolls or files..."
+               class="w-full sm:w-56 px-2.5 py-1 text-xs bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]" />
+      </div>
+    </div>
+
+    <div x-cloak x-show="uploadStatus || uploadError"
+         :class="uploadError ? 'border-[#DC2626]/40 bg-[#FEE2E2]/60 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5]' : 'border-[#D95D24]/30 bg-[#FFF7ED] dark:bg-[#2A170B] text-[#9A3412] dark:text-[#FDBA74]'"
+         class="mt-3 px-3 py-2 border rounded text-xs flex items-center justify-between gap-3">
+      <span x-text="uploadError || uploadStatus"></span>
+      <button @click="uploadStatus = ''; uploadError = ''" class="text-[11px] underline shrink-0 cursor-pointer">Dismiss</button>
+    </div>
+
+    <!-- Mobile Filter Bar -->
+    <div class="flex md:hidden items-center gap-1.5 overflow-x-auto py-2.5 border-b border-[#E5E5E2] dark:border-[#242422] text-[11px]">
+      <template x-for="tab in filterTabs" :key="tab.id">
+        <button @click="setFilter(tab.id)"
+                :class="statusFilter === tab.id ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]' : 'text-[#6B6A66] dark:text-[#969590]'"
+                class="px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer"
+                x-text="tab.label"></button>
+      </template>
     </div>
 
     <!-- Photo-First Contact Sheet Workspace -->
@@ -100,12 +139,15 @@
                 <span class="text-xs font-medium truncate" x-text="roll.roll_name"></span>
                 <span class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0" x-text="roll.total_files"></span>
               </div>
-              <div class="flex items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
+              <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
                 <span class="text-[#15803D] dark:text-[#4ADE80]" x-text="roll.exported_count + 'e'"></span>
                 <span>·</span>
                 <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="roll.imported_count + 'i'"></span>
                 <span>·</span>
                 <span :class="roll.unimported_count > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''" x-text="roll.unimported_count + 'u'"></span>
+                <template x-if="(roll.needs_edit_count || 0) > 0">
+                  <span>· <span class="text-[#D95D24]" x-text="roll.needs_edit_count + 'ed'"></span></span>
+                </template>
               </div>
             </button>
           </template>
@@ -118,36 +160,73 @@
       <section class="lg:col-span-9 xl:col-span-10">
         <template x-if="activeRoll">
           <div>
-            <div class="flex items-baseline justify-between gap-4 mb-3">
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
               <h1 class="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]" x-text="activeRoll.roll_name"></h1>
-              <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono" x-text="frames.length + ' frames'"></span>
+              <div class="flex flex-wrap items-center gap-2">
+                <button @click="setRollFlag('needs_edit', !(activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0))"
+                        :class="activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#D95D24]'"
+                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
+                  <span x-text="activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Marked Edit' : 'Roll Needs Edit'"></span>
+                </button>
+                <button @click="setRollFlag('user_checked', !(activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0))"
+                        :class="activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'bg-[#15803D] text-white border-[#15803D]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'"
+                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
+                  <span x-text="activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Checked' : 'Mark Roll Checked'"></span>
+                </button>
+                <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono whitespace-nowrap" x-text="frames.length + ' frames'"></span>
+              </div>
             </div>
 
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
               <template x-for="(frame, idx) in frames" :key="frame.id">
-                <button @click="openLightbox(idx)" class="group text-left bg-white dark:bg-[#161614] border border-[#E5E5E2] dark:border-[#242422] rounded overflow-hidden hover:border-[#181816] dark:hover:border-[#6B6A66] transition-colors focus:outline-none cursor-pointer">
-                  <div class="aspect-[3/2] bg-[#1A1A18] overflow-hidden">
-                    <template x-if="frame.thumb_ready">
-                      <img :src="'/thumbs/' + frame.thumb_hash + '.jpg'" :alt="frame.filename" loading="lazy" class="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200" />
-                    </template>
-                    <template x-if="!frame.thumb_ready">
-                      <div class="w-full h-full flex items-center justify-center text-[11px] font-mono text-[#969590]" x-text="frame.ext.toUpperCase()"></div>
-                    </template>
-                  </div>
-                  <div class="px-2.5 py-2">
-                    <div class="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate" x-text="frame.filename"></div>
-                    <div class="flex items-center gap-1 text-[10px] mt-0.5">
+                <div :class="frame.needs_edit ? 'border-[#D95D24]/60' : frame.user_checked ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40' : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'"
+                     class="group bg-white dark:bg-[#161614] border rounded overflow-hidden flex flex-col justify-between transition-colors">
+                  <button type="button" @click="openLightbox(idx)" class="text-left w-full flex-1 focus:outline-none cursor-pointer">
+                    <div class="aspect-[3/2] bg-[#1A1A18] overflow-hidden">
+                      <img :src="'/thumbs/' + frame.thumb_hash + '.jpg'" :alt="frame.filename" loading="lazy"
+                           class="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                           @error="$el.style.display='none'; if ($el.nextElementSibling) $el.nextElementSibling.style.display='flex'" />
+                      <div style="display:none" class="w-full h-full items-center justify-center text-[11px] font-mono text-[#969590]" x-text="frame.ext.toUpperCase()"></div>
+                    </div>
+                    <div class="px-2.5 pt-2 pb-1">
+                      <div class="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate" x-text="frame.filename"></div>
+                    </div>
+                  </button>
+
+                  <div class="px-2.5 pb-2 pt-1 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1 text-[10px]">
                       <span :class="{
                         'text-[#15803D] dark:text-[#4ADE80]': frame.lr_status === 'exported',
                         'text-[#B45309] dark:text-[#FBBF24]': frame.lr_status === 'imported',
                         'text-[#B91C1C] dark:text-[#F87171] font-medium': frame.lr_status === 'unimported'
                       }" x-text="statusLabel(frame.lr_status)"></span>
+                      <template x-if="frame.needs_edit">
+                        <span class="text-[#D95D24] font-medium">· Needs Photo Edit</span>
+                      </template>
+                      <template x-if="frame.user_checked">
+                        <span class="text-[#15803D] dark:text-[#4ADE80] font-medium">· Checked</span>
+                      </template>
                       <template x-if="frame.in_zip">
                         <span class="text-[#6B6A66] dark:text-[#8E8D89]">· Zip</span>
                       </template>
                     </div>
+
+                    <div class="flex items-center gap-1.5">
+                      <button type="button"
+                              @click="toggleFrameFlag(frame, 'needs_edit')"
+                              :class="frame.needs_edit ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24] hover:text-[#D95D24]'"
+                              class="px-1.5 py-0.5 text-[10px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
+                        <span x-text="frame.needs_edit ? 'Needs Edit' : 'Edit'"></span>
+                      </button>
+                      <button type="button"
+                              @click="toggleFrameFlag(frame, 'user_checked')"
+                              :class="frame.user_checked ? 'bg-[#15803D] text-white border-[#15803D]' : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'"
+                              class="px-1.5 py-0.5 text-[10px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
+                        <span x-text="frame.user_checked ? 'Checked' : 'Check'"></span>
+                      </button>
+                    </div>
                   </div>
-                </button>
+                </div>
               </template>
             </div>
           </div>
@@ -165,19 +244,79 @@
       </div>
 
       <div class="p-5 space-y-4 text-xs">
-        <!-- Slide 1: Film Mount -->
+        <!-- Slide 1: Film Mount + Offline CSV Acceleration -->
         <div x-show="setupSlide === 0" class="space-y-3">
-          <h2 class="font-display text-sm font-semibold">1. MergerFS Film Mount</h2>
+          <h2 class="font-display text-sm font-semibold">1. MergerFS Film Mount &amp; CSV Fast Index</h2>
           <p class="text-[#575653] dark:text-[#969590] leading-relaxed">
-            Mount your film archive as read-only (<code class="font-mono">:ro</code>) into <code class="font-mono">/film</code> inside Docker Compose.
+            Mount your film archive read-only (<code class="font-mono">:ro</code>) into <code class="font-mono">/film</code>. Optionally provide an Offline Files <code class="font-mono">.csv</code> export so scans locate <code class="font-mono">FILM</code> roll folders without walking the full NAS tree.
           </p>
-          <div x-show="summary.scan.last_error || summary.total_files === 0"
+          <div x-show="summary.scan.running"
+               class="p-3 rounded border border-[#D95D24]/40 bg-[#FFF7ED] dark:bg-[#2A170B] text-[#9A3412] dark:text-[#FDBA74] space-y-1">
+            <div class="font-medium flex items-center justify-between gap-2">
+              <span x-text="scanPhaseLabel()"></span>
+              <span class="font-mono text-[11px]" x-show="summary.scan.total > 0" x-text="summary.scan.processed + ' / ' + summary.scan.total"></span>
+            </div>
+            <div class="font-mono text-[11px] truncate opacity-85" x-show="summary.scan.current_file" x-text="summary.scan.current_file"></div>
+          </div>
+          <div x-show="!summary.scan.running && (summary.scan.last_error || summary.total_files === 0)"
                class="p-3 rounded border border-[#F59E0B]/40 bg-[#FEF3C7]/60 dark:bg-[#451A03]/40 text-[#92400E] dark:text-[#FCD34D]">
-            <strong>Warning:</strong> <span x-text="summary.scan.last_error || '0 film scans detected in /film. Check your mergerfs host path in docker-compose.yml.'"></span>
+            <strong>Warning:</strong> <span x-text="summary.scan.last_error || '0 film scans detected in /film. Check your mergerfs host path in Compose and verify visible folders below.'"></span>
           </div>
           <div x-show="!summary.scan.last_error && summary.total_files > 0"
                class="p-3 rounded border border-[#16A34A]/30 bg-[#DCFCE7]/50 dark:bg-[#052E16]/40 text-[#166534] dark:text-[#86EFAC]">
             Mount verified: <span class="font-mono" x-text="summary.total_files"></span> scans indexed across <span class="font-mono" x-text="summary.total_rolls"></span> rolls.
+            <template x-if="summary.csv_meta && summary.csv_meta.mode === 'csv_accelerated'">
+              <span class="block mt-1 font-mono text-[11px]" x-text="'CSV-accelerated: walked ' + summary.csv_meta.matched_nas_dirs + ' targeted folders'"></span>
+            </template>
+          </div>
+          <div x-show="summary.diagnostics" class="p-3 rounded border border-[#E5E5E2] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] space-y-1 font-mono text-[11px]">
+            <div class="text-[#575653] dark:text-[#969590]">
+              <span>Visible in </span><span x-text="(summary.diagnostics && summary.diagnostics.film_root) || '/film'"></span>:
+              <template x-if="summary.diagnostics && !summary.diagnostics.film_root_exists">
+                <span class="text-[#B91C1C] dark:text-[#F87171]"> path missing inside container</span>
+              </template>
+              <template x-if="summary.diagnostics && summary.diagnostics.film_root_exists && !summary.diagnostics.film_root_readable">
+                <span class="text-[#B91C1C] dark:text-[#F87171]"> permission denied (check PUID/PGID)</span>
+              </template>
+              <template x-if="summary.diagnostics && summary.diagnostics.film_root_exists && summary.diagnostics.film_root_readable && (summary.diagnostics.film_root_entries || []).length === 0">
+                <span class="text-[#B45309] dark:text-[#FBBF24]"> directory is empty</span>
+              </template>
+              <template x-if="summary.diagnostics && (summary.diagnostics.film_root_entries || []).length > 0">
+                <span class="text-[#181816] dark:text-[#ECECE8]" x-text="summary.diagnostics.film_root_entries.join(', ')"></span>
+              </template>
+            </div>
+            <div x-show="summary.diagnostics && (summary.diagnostics.matched_film_roots || []).length > 0" class="text-[#575653] dark:text-[#969590] truncate">
+              <span>Matched FILM roots: </span><span class="text-[#181816] dark:text-[#ECECE8]" x-text="summary.diagnostics.matched_film_roots.join(', ')"></span>
+            </div>
+          </div>
+
+          <div @dragover.prevent="csvDragOver = true"
+               @dragleave.prevent="csvDragOver = false"
+               @drop.prevent="csvDragOver = false; uploadOfflineCsvFiles($event.dataTransfer.files)"
+               :class="csvDragOver ? 'border-[#D95D24] bg-[#FFF7ED]/70 dark:bg-[#2A170B]/50' : 'border-[#E5E5E2] dark:border-[#2C2C29]'"
+               class="p-3 rounded border space-y-2 transition-colors">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <span class="font-medium">Offline Files CSV Index (<span class="font-mono" x-text="(summary.offline_csv || []).length"></span> loaded)</span>
+                <div class="text-[11px] text-[#6B6A66] dark:text-[#969590]">Saves straight into <code class="font-mono">/cache/offline_csv</code> (bypasses Samba permissions).</div>
+              </div>
+              <label class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0">
+                <span x-text="uploadingCsv ? ('Uploading ' + uploadPct + '%') : 'Upload .csv'"></span>
+                <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
+              </label>
+            </div>
+            <div x-show="uploadingCsv || uploadStatus || uploadError"
+                 :class="uploadError ? 'text-[#B91C1C] dark:text-[#F87171]' : 'text-[#9A3412] dark:text-[#FDBA74]'"
+                 class="text-[11px] font-mono"
+                 x-text="uploadError || uploadStatus"></div>
+            <div x-show="(summary.offline_csv || []).length > 0" class="space-y-1 font-mono text-[11px]">
+              <template x-for="c in summary.offline_csv" :key="c.name">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate" x-text="c.name + ' (' + formatBytes(c.size_bytes) + ', ' + c.source + ')'"></span>
+                  <button x-show="c.source === 'uploaded'" @click="deleteOfflineCsv(c.name)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
+                </div>
+              </template>
+            </div>
           </div>
         </div>
 
@@ -185,16 +324,37 @@
         <div x-show="setupSlide === 1" class="space-y-3">
           <h2 class="font-display text-sm font-semibold">2. Lightroom Catalog Sync</h2>
           <p class="text-[#575653] dark:text-[#969590] leading-relaxed">
-            Sync copies of your <code class="font-mono">.lrcat</code> files into <code class="font-mono">/catalogs</code> via <code class="font-mono">rsync</code> or Syncthing. Never point directly at an open catalog.
+            Sync copies of your <code class="font-mono">.lrcat</code> files into <code class="font-mono">/catalogs</code> via <code class="font-mono">rsync</code>, or upload <code class="font-mono">.lrcat</code> copies directly below if Samba blocks writes. Never point directly at an open catalog.
           </p>
-          <pre class="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:/path/to/catalogs/</pre>
+          <pre class="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:/srv/mergerfs/YMP/YMP/docker/film-auditor/catalogs/</pre>
+          <div class="p-3 rounded border border-[#E5E5E2] dark:border-[#2C2C29] space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium">Browser Catalog Upload (<span class="font-mono" x-text="(summary.uploaded_catalogs || []).length"></span> in cache)</span>
+              <label class="px-2.5 py-1 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0">
+                <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : 'Upload .lrcat'"></span>
+                <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
+              </label>
+            </div>
+            <div x-show="uploadingCatalog || uploadStatus || uploadError"
+                 :class="uploadError ? 'text-[#B91C1C] dark:text-[#F87171]' : 'text-[#9A3412] dark:text-[#FDBA74]'"
+                 class="text-[11px] font-mono"
+                 x-text="uploadError || uploadStatus"></div>
+            <div x-show="(summary.uploaded_catalogs || []).length > 0" class="space-y-1 font-mono text-[11px]">
+              <template x-for="cat in summary.uploaded_catalogs" :key="cat.name">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate" x-text="cat.name + ' (' + formatBytes(cat.size_bytes) + ')'"></span>
+                  <button @click="deleteCatalog(cat.name)" class="text-[#B91C1C] dark:text-[#F87171] cursor-pointer shrink-0">Remove</button>
+                </div>
+              </template>
+            </div>
+          </div>
           <div x-show="(summary.catalogs || []).length === 0"
                class="p-3 rounded border border-[#DC2626]/40 bg-[#FEE2E2]/60 dark:bg-[#450A0A]/40 text-[#991B1B] dark:text-[#FCA5A5]">
-            <strong>Warning:</strong> No <code class="font-mono">.lrcat</code> files found in <code class="font-mono">/catalogs</code>. Every frame is marked Unimported.
+            <strong>Warning:</strong> No <code class="font-mono">.lrcat</code> files found in <code class="font-mono">/catalogs</code> or <code class="font-mono">/cache/catalogs</code>. Every frame is marked Unimported.
           </div>
           <div x-show="(summary.catalogs || []).length > 0 && summary.total_files > 0 && summary.unimported === summary.total_files"
                class="p-3 rounded border border-[#F59E0B]/40 bg-[#FEF3C7]/60 dark:bg-[#451A03]/40 text-[#92400E] dark:text-[#FCD34D]">
-            <strong>Warning:</strong> Catalog loaded, but 0 files matched. Check <code class="font-mono">PATH_ANCHOR</code> in <code class="font-mono">docker-compose.yml</code>.
+            <strong>Warning:</strong> Catalog loaded, but 0 files matched. Check <code class="font-mono">PATH_ANCHOR</code> in Compose.
           </div>
         </div>
 
@@ -202,12 +362,17 @@
         <div x-show="setupSlide === 2" class="space-y-3">
           <h2 class="font-display text-sm font-semibold">3. SSD Cache &amp; GitHub Updates</h2>
           <p class="text-[#575653] dark:text-[#969590] leading-relaxed">
-            Extracted 400px previews and the SQLite audit database live in <code class="font-mono">/cache</code> on SSD. To update from <code class="font-mono">github.com/yannym/filmaudit</code> on your NAS:
+            Extracted 400px previews, Offline CSV uploads, and your Checked / Needs Photo Edit flags live in <code class="font-mono">/cache</code> on SSD across rescans.
           </p>
-          <pre class="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">git pull && docker compose up -d --build</pre>
-          <button @click="triggerScan(false)" class="px-3 py-1.5 text-xs font-medium bg-[#D95D24] text-white rounded hover:opacity-90 cursor-pointer">
-            Run Full Scan Now
-          </button>
+          <pre class="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">docker compose build --no-cache && docker compose up -d</pre>
+          <div class="flex flex-wrap items-center gap-2">
+            <button @click="triggerScan(false, true)" class="px-3 py-1.5 text-xs font-medium bg-[#D95D24] text-white rounded hover:opacity-90 cursor-pointer">
+              Run Scan Now
+            </button>
+            <button @click="triggerScan(false, false)" class="px-3 py-1.5 text-xs font-medium border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer">
+              Force Full Walk
+            </button>
+          </div>
         </div>
       </div>
 
@@ -239,7 +404,15 @@
       </div>
       <div class="p-5 space-y-4 text-xs divide-y divide-[#E5E5E2] dark:divide-[#242422]">
         <div class="space-y-1">
-          <div class="font-mono text-[11px] text-[#D95D24]">v1.3 · 2026-12-06</div>
+          <div class="font-mono text-[11px] text-[#D95D24]">v1.5 · 2026-12-14</div>
+          <p class="text-[#575653] dark:text-[#C7C6C2]">Instant roll &amp; frame indexing before background thumbnailing, shallow FILM folder pruning across YMP 2022–2026, streaming browser CSV &amp; .lrcat uploads (no Samba write permissions needed), and /film mount diagnostics.</p>
+        </div>
+        <div class="pt-3 space-y-1">
+          <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">v1.4 · 2026-12-14</div>
+          <p class="text-[#575653] dark:text-[#C7C6C2]">Added Offline Files .csv scan acceleration (mount /offline-csv or upload in Setup) plus persistent Checked and Needs Photo Edit flags.</p>
+        </div>
+        <div class="pt-3 space-y-1">
+          <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">v1.3 · 2026-12-06</div>
           <p class="text-[#575653] dark:text-[#C7C6C2]">Added .env parameterization and GitHub pull/rebuild instructions for github.com/yannym/filmaudit.</p>
         </div>
         <div class="pt-3 space-y-1">
@@ -249,10 +422,6 @@
         <div class="pt-3 space-y-1">
           <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">v1.1 · 2026-12-06</div>
           <p class="text-[#575653] dark:text-[#C7C6C2]">Added zip-native thumbnail extraction via rawpy/exiftool and read-only SQLite URI catalog loading.</p>
-        </div>
-        <div class="pt-3 space-y-1">
-          <div class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590]">v1.0 · 2026-12-06</div>
-          <p class="text-[#575653] dark:text-[#C7C6C2]">Initial FastAPI + Alpine.js scanner and Lightroom .lrcat audit engine.</p>
         </div>
       </div>
     </div>
@@ -270,12 +439,24 @@
           <img :src="'/thumbs/' + frames[lightbox].thumb_hash + '.jpg'" :alt="frames[lightbox].filename" class="max-h-[74vh] object-contain" />
         </div>
         <div class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-[11px] text-[#C7C6C2] font-mono">
-          <div class="flex items-center gap-2.5">
+          <div class="flex flex-wrap items-center gap-2.5">
             <span x-text="statusLabel(frames[lightbox].lr_status)"></span>
+            <span x-show="frames[lightbox].needs_edit" class="text-[#FB923C]">· Needs Photo Edit</span>
+            <span x-show="frames[lightbox].user_checked" class="text-[#4ADE80]">· Checked</span>
             <span x-show="frames[lightbox].lr_catalog" x-text="'· ' + frames[lightbox].lr_catalog"></span>
             <span x-show="frames[lightbox].in_zip" x-text="'· ' + frames[lightbox].zip_member"></span>
           </div>
           <div class="flex items-center gap-2">
+            <button @click="toggleFrameFlag(frames[lightbox], 'needs_edit')"
+                    :class="frames[lightbox].needs_edit ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'border-[#3F3F3C] hover:bg-[#272725]'"
+                    class="px-2.5 py-1 border rounded whitespace-nowrap cursor-pointer">
+              <span x-text="frames[lightbox].needs_edit ? 'Needs Photo Edit' : 'Mark Needs Edit'"></span>
+            </button>
+            <button @click="toggleFrameFlag(frames[lightbox], 'user_checked')"
+                    :class="frames[lightbox].user_checked ? 'bg-[#15803D] text-white border-[#15803D]' : 'border-[#3F3F3C] hover:bg-[#272725]'"
+                    class="px-2.5 py-1 border rounded whitespace-nowrap cursor-pointer">
+              <span x-text="frames[lightbox].user_checked ? 'Checked' : 'Mark Checked'"></span>
+            </button>
             <button @click="prevFrame()" class="px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] cursor-pointer">Prev</button>
             <button @click="nextFrame()" class="px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] cursor-pointer">Next</button>
           </div>
@@ -287,11 +468,12 @@
   <script>
     function filmAuditor() {
       return {
-        summary: { total_rolls: 0, total_files: 0, exported: 0, imported: 0, unimported: 0, in_zip: 0, catalogs: [], scan: { running: false, processed: 0, total: 0, last_error: null } },
+        summary: { total_rolls: 0, total_files: 0, exported: 0, imported: 0, unimported: 0, checked_count: 0, needs_edit_count: 0, in_zip: 0, catalogs: [], uploaded_catalogs: [], offline_csv: [], csv_meta: null, diagnostics: null, scan: { running: false, phase: 'idle', processed: 0, total: 0, current_file: '', last_error: null } },
         rolls: [],
         activeRoll: null,
         frames: [],
         statusFilter: 'all',
+        hideChecked: false,
         searchQuery: '',
         lightbox: null,
         showSetup: false,
@@ -299,11 +481,19 @@
         showChangelog: false,
         darkMode: false,
         pollTimer: null,
+        uploadingCsv: false,
+        uploadingCatalog: false,
+        uploadPct: 0,
+        uploadStatus: '',
+        uploadError: '',
+        csvDragOver: false,
         filterTabs: [
           { id: 'all', label: 'All' },
           { id: 'unimported', label: 'Unimported' },
           { id: 'imported', label: 'Imported' },
           { id: 'exported', label: 'Exported' },
+          { id: 'needs_edit', label: 'Needs Photo Edit' },
+          { id: 'checked', label: 'Checked' },
           { id: 'zip', label: 'Inside Zip' },
         ],
         async init() {
@@ -315,11 +505,25 @@
           await this.loadSummary();
           await this.loadRolls();
           this.pollTimer = setInterval(async () => {
-            if (this.summary.scan.running) {
+            if (this.summary.scan.running || this.showSetup) {
+              const prevFiles = this.summary.total_files || 0;
+              const wasRunning = Boolean(this.summary.scan.running);
               await this.loadSummary();
-              if (!this.summary.scan.running) await this.loadRolls();
+              if ((this.summary.total_files || 0) !== prevFiles || (wasRunning && !this.summary.scan.running)) {
+                await this.loadRolls();
+              }
             }
           }, 1500);
+        },
+        scanPhaseLabel() {
+          const p = this.summary.scan && this.summary.scan.phase;
+          if (p === 'reading_catalogs') return 'Reading Lightroom catalogs...';
+          if (p === 'reading_offline_csv') return 'Reading Offline Files CSV...';
+          if (p === 'locating_film_folders') return 'Locating FILM folders under /film...';
+          if (p === 'walking_filesystem') return 'Indexing film scans...';
+          if (p === 'updating_index') return 'Saving roll index...';
+          if (p === 'caching_thumbnails') return 'Generating contact-sheet previews...';
+          return 'Scanning /film...';
         },
         toggleDark() {
           this.darkMode = !this.darkMode;
@@ -339,20 +543,34 @@
           this.summary = await res.json();
         },
         async loadRolls() {
-          const params = new URLSearchParams({ status: this.statusFilter, q: this.searchQuery });
+          const params = new URLSearchParams({
+            status: this.statusFilter,
+            q: this.searchQuery,
+            hide_checked: this.hideChecked ? 'true' : 'false',
+          });
           const res = await fetch('/api/rolls?' + params.toString());
           this.rolls = await res.json();
           if (this.rolls.length > 0 && (!this.activeRoll || !this.rolls.some(r => r.id === this.activeRoll.id))) {
             await this.selectRoll(this.rolls[0]);
           } else if (this.activeRoll) {
-            await this.selectRoll(this.activeRoll);
+            const match = this.rolls.find(r => r.id === this.activeRoll.id);
+            if (match) {
+              await this.selectRoll(match);
+            } else {
+              this.activeRoll = null;
+              this.frames = [];
+            }
           } else {
             this.frames = [];
           }
         },
         async selectRoll(roll) {
           this.activeRoll = roll;
-          const params = new URLSearchParams({ status: this.statusFilter, q: this.searchQuery });
+          const params = new URLSearchParams({
+            status: this.statusFilter,
+            q: this.searchQuery,
+            hide_checked: this.hideChecked ? 'true' : 'false',
+          });
           const res = await fetch(`/api/rolls/${roll.id}/files?` + params.toString());
           this.frames = await res.json();
         },
@@ -360,8 +578,142 @@
           this.statusFilter = tabId;
           await this.loadRolls();
         },
-        async triggerScan(forceThumbs) {
-          await fetch('/api/scan?force_thumbs=' + (forceThumbs ? 'true' : 'false'), { method: 'POST' });
+        async toggleHideChecked() {
+          this.hideChecked = !this.hideChecked;
+          await this.loadRolls();
+        },
+        async toggleFrameFlag(frame, field) {
+          const nextVal = !Boolean(frame[field]);
+          const payload = field === 'needs_edit'
+            ? { needs_edit: nextVal }
+            : { user_checked: nextVal };
+          const res = await fetch(`/api/files/${frame.id}/flags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (res.ok) {
+            await this.loadSummary();
+            await this.loadRolls();
+          }
+        },
+        async setRollFlag(field, val) {
+          if (!this.activeRoll) return;
+          const payload = field === 'needs_edit'
+            ? { needs_edit: val }
+            : { user_checked: val };
+          const res = await fetch(`/api/rolls/${this.activeRoll.id}/flags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (res.ok) {
+            await this.loadSummary();
+            await this.loadRolls();
+          }
+        },
+        formatBytes(bytes) {
+          if (!bytes) return '0 B';
+          const units = ['B', 'KB', 'MB', 'GB'];
+          let v = bytes;
+          let i = 0;
+          while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+          return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+        },
+        streamUpload(url, file) {
+          return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', url, true);
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable) {
+                this.uploadPct = Math.round((ev.loaded / ev.total) * 100);
+                this.uploadStatus = `Uploading ${file.name} (${this.uploadPct}%)...`;
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve(JSON.parse(xhr.responseText || '{}'));
+              } else {
+                let msg = `Upload failed (${xhr.status})`;
+                try {
+                  const err = JSON.parse(xhr.responseText || '{}');
+                  if (err.detail) msg = err.detail;
+                } catch {}
+                reject(new Error(msg));
+              }
+            };
+            xhr.onerror = () => reject(new Error('Network error while uploading ' + file.name));
+            xhr.send(file);
+          });
+        },
+        async uploadOfflineCsv(event) {
+          const files = Array.from(event.target.files || []);
+          event.target.value = '';
+          await this.uploadOfflineCsvFiles(files);
+        },
+        async uploadOfflineCsvFiles(fileList) {
+          const files = Array.from(fileList || []);
+          if (files.length === 0) return;
+          this.uploadingCsv = true;
+          this.uploadError = '';
+          this.uploadPct = 0;
+          try {
+            for (const file of files) {
+              this.uploadStatus = `Uploading ${file.name}...`;
+              await this.streamUpload('/api/offline-csv?filename=' + encodeURIComponent(file.name), file);
+            }
+            await this.loadSummary();
+            if (!this.summary.scan.running) {
+              this.uploadStatus = `Saved ${files.length} CSV file(s) to NAS cache — starting CSV-accelerated scan...`;
+              await this.triggerScan(false, true);
+            } else {
+              this.uploadStatus = `Saved ${files.length} CSV file(s) to NAS cache. Click Rescan once the active scan finishes.`;
+            }
+          } catch (err) {
+            this.uploadError = err.message || 'CSV upload failed';
+            this.uploadStatus = '';
+          } finally {
+            this.uploadingCsv = false;
+            this.uploadPct = 0;
+          }
+        },
+        async deleteOfflineCsv(name) {
+          await fetch('/api/offline-csv/' + encodeURIComponent(name), { method: 'DELETE' });
+          await this.loadSummary();
+        },
+        async uploadCatalog(event) {
+          const files = Array.from(event.target.files || []);
+          event.target.value = '';
+          if (files.length === 0) return;
+          this.uploadingCatalog = true;
+          this.uploadError = '';
+          this.uploadPct = 0;
+          try {
+            for (const file of files) {
+              this.uploadStatus = `Uploading ${file.name}...`;
+              await this.streamUpload('/api/catalogs?filename=' + encodeURIComponent(file.name), file);
+            }
+            await this.loadSummary();
+            if (!this.summary.scan.running) {
+              this.uploadStatus = `Saved ${files.length} catalog(s) to NAS cache — rescanning against Lightroom...`;
+              await this.triggerScan(false, true);
+            } else {
+              this.uploadStatus = `Saved ${files.length} catalog(s) to NAS cache. Click Rescan once the active scan finishes.`;
+            }
+          } catch (err) {
+            this.uploadError = err.message || 'Catalog upload failed';
+            this.uploadStatus = '';
+          } finally {
+            this.uploadingCatalog = false;
+            this.uploadPct = 0;
+          }
+        },
+        async deleteCatalog(name) {
+          await fetch('/api/catalogs/' + encodeURIComponent(name), { method: 'DELETE' });
+          await this.loadSummary();
+        },
+        async triggerScan(forceThumbs, useCsv = true) {
+          await fetch(`/api/scan?force_thumbs=${forceThumbs ? 'true' : 'false'}&use_csv=${useCsv ? 'true' : 'false'}`, { method: 'POST' });
           await this.loadSummary();
         },
         statusLabel(s) {

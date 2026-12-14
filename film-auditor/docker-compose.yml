@@ -3,22 +3,27 @@ services:
     build: .
     container_name: film-auditor
     ports:
-      - "${HOST_PORT:-8080}:8080"
+      - "${HOST_PORT:-4220}:8080"
     environment:
       FILM_ROOT: "/film"
       CATALOG_DIR: "/catalogs"
       CACHE_DIR: "/cache"
-      PATH_ANCHOR: "${PATH_ANCHOR:-YMP 2026/FILM/}"
+      OFFLINE_CSV_DIR: "/offline-csv"
+      PATH_ANCHOR: "${PATH_ANCHOR:-BACKUPS/}"
+      FILM_FOLDER_FILTER: "${FILM_FOLDER_FILTER:-FILM}"
+      CSV_FOLDER_KEYWORD: "${CSV_FOLDER_KEYWORD:-FILM}"
       THUMB_SIZE: "${THUMB_SIZE:-400}"
       SCAN_ON_STARTUP: "${SCAN_ON_STARTUP:-true}"
       TZ: "${TZ:-America/Los_Angeles}"
     volumes:
-      # MergerFS film archive (mounted read-only so scans are never altered)
-      - "${FILM_HOST_PATH:-/srv/mergerfs/YOUR_POOL/YMP/BACKUPS/YMP 2026/FILM}:/film:ro"
+      # MergerFS BACKUPS root (covers YMP 2022–2026; mounted read-only)
+      - "${FILM_HOST_PATH:-/srv/mergerfs/YMP/YMP/BACKUPS}:/film:ro"
       # Synced copies of Lightroom Classic .lrcat files (read-only)
-      - "${CATALOG_HOST_PATH:-/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/catalogs}:/catalogs:ro"
-      # Persistent SSD cache for thumbnails and SQLite index DB
-      - "${CACHE_HOST_PATH:-/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/cache}:/cache"
+      - "${CATALOG_HOST_PATH:-/srv/mergerfs/YMP/YMP/docker/film-auditor/catalogs}:/catalogs:ro"
+      # Persistent cache for thumbnails, SQLite index DB, and flags
+      - "${CACHE_HOST_PATH:-/srv/mergerfs/YMP/YMP/docker/film-auditor/cache}:/cache"
+      # Optional: Offline Files .csv exports for faster NAS scan discovery (read-only)
+      - "${OFFLINE_CSV_HOST_PATH:-/srv/mergerfs/YMP/YMP/docker/film-auditor/offline-csv}:/offline-csv:ro"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]

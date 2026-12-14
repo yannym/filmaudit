@@ -13,6 +13,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   Layers,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -41,6 +42,7 @@ interface FolderBundle {
   imported: number;
   unimported: number;
   checked: number;
+  needsEdit: number;
   remainingGaps: number;
   latestImportedDate: string | null;
   verdict:
@@ -72,6 +74,9 @@ interface SqliteAuditWorkspaceProps {
   onToggleCheckPath: (normalizedPath: string) => void;
   onSetCheckPaths: (normalizedPaths: string[], checked: boolean) => void;
   onClearCheckedPaths: () => void;
+  needsEditPaths: Set<string>;
+  onToggleNeedsEditPath: (normalizedPath: string) => void;
+  onSetNeedsEditPaths: (normalizedPaths: string[], needsEdit: boolean) => void;
 }
 
 function flagLabel(flag: LrPickFlag): string {
@@ -159,10 +164,14 @@ export function SqliteAuditWorkspace({
   onToggleCheckPath,
   onSetCheckPaths,
   onClearCheckedPaths,
+  needsEditPaths,
+  onToggleNeedsEditPath,
+  onSetNeedsEditPaths,
 }: SqliteAuditWorkspaceProps) {
   const [selectedRoll, setSelectedRoll] = useState<string>('all');
   const [selectedDrive, setSelectedDrive] = useState<string>('all');
   const [unexportedOnly, setUnexportedOnly] = useState<boolean>(false);
+  const [needsEditOnly, setNeedsEditOnly] = useState<boolean>(false);
   const [hideChecked, setHideChecked] = useState<boolean>(false);
   const [flagFilter, setFlagFilter] = useState<FlagFilterMode>('exclude_rejected');
   const [skipJpgDuplicates, setSkipJpgDuplicates] = useState<boolean>(true);
@@ -202,6 +211,7 @@ export function SqliteAuditWorkspace({
     return result.files.filter((f) => {
       if (skipJpgDuplicates && f.isJpgDupOfExportedTiff) return false;
       if (hideChecked && checkedPaths.has(f.normalizedPath)) return false;
+      if (needsEditOnly && !needsEditPaths.has(f.normalizedPath)) return false;
       if (flagFilter === 'exclude_rejected' && f.lrFlag === 'rejected') return false;
       if (flagFilter === 'unflagged' && f.lrFlag !== 'unflagged') return false;
       if (flagFilter === 'picked' && f.lrFlag !== 'picked') return false;
@@ -235,7 +245,9 @@ export function SqliteAuditWorkspace({
     result,
     skipJpgDuplicates,
     hideChecked,
+    needsEditOnly,
     checkedPaths,
+    needsEditPaths,
     flagFilter,
     selectedRoll,
     selectedDrive,
@@ -260,8 +272,11 @@ export function SqliteAuditWorkspace({
       const imported = files.filter((f) => f.lrStatus === 'imported').length;
       const unimported = files.filter((f) => f.lrStatus === 'unimported').length;
       const checked = files.filter((f) => checkedPaths.has(f.normalizedPath)).length;
+      const needsEdit = files.filter((f) => needsEditPaths.has(f.normalizedPath)).length;
       const remainingGaps = files.filter(
-        (f) => f.lrStatus !== 'exported' && !checkedPaths.has(f.normalizedPath)
+        (f) =>
+          (f.lrStatus !== 'exported' && !checkedPaths.has(f.normalizedPath)) ||
+          needsEditPaths.has(f.normalizedPath)
       ).length;
       const total = files.length;
       const drives = Array.from(new Set(files.map((f) => f.driveName))).sort();
@@ -274,7 +289,7 @@ export function SqliteAuditWorkspace({
       }
 
       let verdict: FolderBundle['verdict'] = 'partial';
-      if (exported === total) verdict = 'all_exported';
+      if (exported === total && needsEdit === 0) verdict = 'all_exported';
       else if (remainingGaps === 0 && checked > 0) verdict = 'confirmed_exported';
       else if (unimported === total) verdict = 'all_unimported';
       else if (exported === 0 && checked === 0) verdict = 'all_unexported';
@@ -289,6 +304,7 @@ export function SqliteAuditWorkspace({
         imported,
         unimported,
         checked,
+        needsEdit,
         remainingGaps,
         latestImportedDate,
         verdict,
@@ -301,7 +317,7 @@ export function SqliteAuditWorkspace({
       if (a.remainingGaps === 0 && b.remainingGaps > 0) return 1;
       return b.label.localeCompare(a.label);
     });
-  }, [filteredFiles, checkedPaths]);
+  }, [filteredFiles, checkedPaths, needsEditPaths]);
 
   const focusedBundle = useMemo(
     () =>
@@ -316,6 +332,7 @@ export function SqliteAuditWorkspace({
     setSelectedRoll('all');
     setSelectedDrive('all');
     setUnexportedOnly(false);
+    setNeedsEditOnly(false);
     setHideChecked(false);
     setFlagFilter('exclude_rejected');
     setSkipJpgDuplicates(true);
@@ -330,7 +347,11 @@ export function SqliteAuditWorkspace({
   function exportCsv(onlyGaps: boolean) {
     if (!result) return;
     const rows = onlyGaps
-      ? filteredFiles.filter((f) => f.lrStatus !== 'exported' && !checkedPaths.has(f.normalizedPath))
+      ? filteredFiles.filter(
+          (f) =>
+            (f.lrStatus !== 'exported' && !checkedPaths.has(f.normalizedPath)) ||
+            needsEditPaths.has(f.normalizedPath)
+        )
       : filteredFiles;
     const escape = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const header = [
@@ -343,6 +364,7 @@ export function SqliteAuditWorkspace({
       'size_bytes',
       'lr_status',
       'user_checked_exported',
+      'needs_photo_edit',
       'lr_flag',
       'is_jpg_dup_of_exported_tiff',
       'match_confidence',
@@ -362,6 +384,7 @@ export function SqliteAuditWorkspace({
         r.sizeBytes,
         escape(r.lrStatus),
         checkedPaths.has(r.normalizedPath) ? 'true' : 'false',
+        needsEditPaths.has(r.normalizedPath) ? 'true' : 'false',
         escape(r.lrFlag),
         r.isJpgDupOfExportedTiff ? 'true' : 'false',
         escape(r.matchConfidence),
@@ -411,12 +434,18 @@ export function SqliteAuditWorkspace({
   const loadedPreviewCount = Object.keys(thumbnails).length;
   const showThumbSlots = loadedPreviewCount > 0;
   const checkedInAuditCount = result.files.filter((f) => checkedPaths.has(f.normalizedPath)).length;
+  const needsEditInAuditCount = result.files.filter((f) =>
+    needsEditPaths.has(f.normalizedPath)
+  ).length;
   const currentFolderFiles =
     focusedBundle ? focusedBundle.files : selectedRoll !== 'all' ? displayedFiles : [];
   const currentFolderPaths = currentFolderFiles.map((f) => f.normalizedPath);
   const isCurrentFolderChecked =
     currentFolderFiles.length > 0 &&
     currentFolderFiles.every((f) => checkedPaths.has(f.normalizedPath));
+  const isCurrentFolderNeedsEdit =
+    currentFolderFiles.length > 0 &&
+    currentFolderFiles.every((f) => needsEditPaths.has(f.normalizedPath));
 
   return (
     <main className="max-w-[1440px] mx-auto px-5 py-4">
@@ -440,6 +469,14 @@ export function SqliteAuditWorkspace({
           <span className="text-[#B91C1C] dark:text-[#F87171]">
             {result.stats.unimported.toLocaleString()} unimported
           </span>
+          {needsEditInAuditCount > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#D95D24]">
+                {needsEditInAuditCount.toLocaleString()} needs edit
+              </span>
+            </>
+          )}
           {checkedInAuditCount > 0 && (
             <>
               <span aria-hidden="true">·</span>
@@ -722,6 +759,28 @@ export function SqliteAuditWorkspace({
             </span>
           </button>
 
+          {/* Needs Photo Edit Filter Toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              setNeedsEditOnly((prev) => !prev);
+              setFocusedBundleKey(null);
+              setVisibleLimit(120);
+            }}
+            title="Show only files flagged as Needs Photo Edit (not marked checked)"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              needsEditOnly
+                ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'
+            }`}
+          >
+            <Pencil className="w-3 h-3" aria-hidden="true" />
+            <span>
+              Needs Photo Edit
+              {needsEditInAuditCount > 0 ? ` (${needsEditInAuditCount})` : ''}
+            </span>
+          </button>
+
           {/* Hide Checked Toggle */}
           <button
             type="button"
@@ -951,22 +1010,40 @@ export function SqliteAuditWorkspace({
               </h1>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               {currentFolderFiles.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onSetCheckPaths(currentFolderPaths, !isCurrentFolderChecked)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    isCurrentFolderChecked
-                      ? 'bg-[#15803D] text-white border-[#15803D]'
-                      : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'
-                  }`}
-                >
-                  <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    {isCurrentFolderChecked ? 'Folder Checked' : 'Mark Folder Checked'}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSetNeedsEditPaths(currentFolderPaths, !isCurrentFolderNeedsEdit)
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isCurrentFolderNeedsEdit
+                        ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                        : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#D95D24]'
+                    }`}
+                  >
+                    <Pencil className="w-3 h-3" aria-hidden="true" />
+                    <span>
+                      {isCurrentFolderNeedsEdit ? 'Folder Needs Edit' : 'Mark Needs Edit'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetCheckPaths(currentFolderPaths, !isCurrentFolderChecked)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isCurrentFolderChecked
+                        ? 'bg-[#15803D] text-white border-[#15803D]'
+                        : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'
+                    }`}
+                  >
+                    <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {isCurrentFolderChecked ? 'Folder Checked' : 'Mark Folder Checked'}
+                    </span>
+                  </button>
+                </>
               )}
 
               <span className="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono tabular-nums whitespace-nowrap">
@@ -996,6 +1073,7 @@ export function SqliteAuditWorkspace({
               {folderBundles.map((bundle) => {
                 const verdict = verdictInfo(bundle.verdict);
                 const isBundleChecked = bundle.total > 0 && bundle.checked === bundle.total;
+                const isBundleNeedsEdit = bundle.total > 0 && bundle.needsEdit === bundle.total;
                 const unconfirmedExported = bundle.files.filter(
                   (f) => f.lrStatus === 'exported' && !checkedPaths.has(f.normalizedPath)
                 ).length;
@@ -1012,7 +1090,9 @@ export function SqliteAuditWorkspace({
                   <div
                     key={bundle.key}
                     className={`bg-white dark:bg-[#161614] border rounded flex flex-col justify-between transition-colors ${
-                      isBundleChecked
+                      isBundleNeedsEdit
+                        ? 'border-[#D95D24]/60'
+                        : isBundleChecked
                         ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40'
                         : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'
                     }`}
@@ -1068,6 +1148,7 @@ export function SqliteAuditWorkspace({
                         <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-[#6B6A66] dark:text-[#969590]">
                           <span>
                             {bundle.exported}e · {bundle.imported}i · {bundle.unimported}u
+                            {bundle.needsEdit > 0 ? ` · ${bundle.needsEdit} edit` : ''}
                             {bundle.checked > 0 ? ` · ${bundle.checked} checked` : ''}
                           </span>
                           {bundle.latestImportedDate && (
@@ -1083,18 +1164,32 @@ export function SqliteAuditWorkspace({
                           ? 'No remaining gaps'
                           : `${bundle.remainingGaps} to verify`}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onSetCheckPaths(bundlePaths, !isBundleChecked)}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          isBundleChecked
-                            ? 'bg-[#15803D] text-white border-[#15803D]'
-                            : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
-                        }`}
-                      >
-                        <CheckCheck className="w-3 h-3" aria-hidden="true" />
-                        <span>{isBundleChecked ? 'Checked' : 'Mark Checked'}</span>
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onSetNeedsEditPaths(bundlePaths, !isBundleNeedsEdit)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            isBundleNeedsEdit
+                              ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                              : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24] hover:text-[#D95D24]'
+                          }`}
+                        >
+                          <Pencil className="w-2.5 h-2.5" aria-hidden="true" />
+                          <span>{isBundleNeedsEdit ? 'Needs Edit' : 'Edit'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSetCheckPaths(bundlePaths, !isBundleChecked)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            isBundleChecked
+                              ? 'bg-[#15803D] text-white border-[#15803D]'
+                              : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
+                          }`}
+                        >
+                          <CheckCheck className="w-3 h-3" aria-hidden="true" />
+                          <span>{isBundleChecked ? 'Checked' : 'Check'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1107,11 +1202,14 @@ export function SqliteAuditWorkspace({
                 {visibleFiles.map((item) => {
                   const thumbUrl = thumbnails[item.id];
                   const isChecked = checkedPaths.has(item.normalizedPath);
+                  const isNeedsEdit = needsEditPaths.has(item.normalizedPath);
                   return (
                     <div
                       key={item.id}
                       className={`group bg-white dark:bg-[#161614] border rounded overflow-hidden flex flex-col justify-between transition-colors ${
-                        isChecked
+                        isNeedsEdit
+                          ? 'border-[#D95D24]/60'
+                          : isChecked
                           ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40'
                           : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'
                       }`}
@@ -1165,6 +1263,14 @@ export function SqliteAuditWorkspace({
                           <span className={statusClass(item.lrStatus)}>
                             {statusLabel(item.lrStatus)}
                           </span>
+                          {isNeedsEdit && (
+                            <>
+                              <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="text-[#D95D24] font-medium">Needs Photo Edit</span>
+                            </>
+                          )}
                           {isChecked && (
                             <>
                               <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
@@ -1231,23 +1337,43 @@ export function SqliteAuditWorkspace({
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => onToggleCheckPath(item.normalizedPath)}
-                          title={
-                            isChecked
-                              ? 'Unmark confirmed export'
-                              : 'Mark as checked and confirmed exported'
-                          }
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            isChecked
-                              ? 'bg-[#15803D] text-white border-[#15803D]'
-                              : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5" aria-hidden="true" />
-                          <span>{isChecked ? 'Checked' : 'Check'}</span>
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onToggleNeedsEditPath(item.normalizedPath)}
+                            title={
+                              isNeedsEdit
+                                ? 'Clear Needs Photo Edit flag'
+                                : 'Flag as Needs Photo Edit (not marked checked)'
+                            }
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              isNeedsEdit
+                                ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                                : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24] hover:text-[#D95D24]'
+                            }`}
+                          >
+                            <Pencil className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>{isNeedsEdit ? 'Needs Edit' : 'Edit'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onToggleCheckPath(item.normalizedPath)}
+                            title={
+                              isChecked
+                                ? 'Unmark confirmed export'
+                                : 'Mark as checked and confirmed exported'
+                            }
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              isChecked
+                                ? 'bg-[#15803D] text-white border-[#15803D]'
+                                : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
+                            }`}
+                          >
+                            <Check className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>{isChecked ? 'Checked' : 'Check'}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1284,6 +1410,22 @@ export function SqliteAuditWorkspace({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  onClick={() => onToggleNeedsEditPath(activeItem.normalizedPath)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                    needsEditPaths.has(activeItem.normalizedPath)
+                      ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                      : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24] hover:text-[#D95D24]'
+                  }`}
+                >
+                  <Pencil className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {needsEditPaths.has(activeItem.normalizedPath)
+                      ? 'Needs Photo Edit'
+                      : 'Needs Edit'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => onToggleCheckPath(activeItem.normalizedPath)}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
                     checkedPaths.has(activeItem.normalizedPath)
@@ -1294,8 +1436,8 @@ export function SqliteAuditWorkspace({
                   <Check className="w-3 h-3" aria-hidden="true" />
                   <span>
                     {checkedPaths.has(activeItem.normalizedPath)
-                      ? 'Checked · Confirmed Exported'
-                      : 'Mark as Checked'}
+                      ? 'Checked'
+                      : 'Mark Checked'}
                   </span>
                 </button>
                 <button
@@ -1326,6 +1468,9 @@ export function SqliteAuditWorkspace({
                   <div className={`mt-0.5 ${statusClass(activeItem.lrStatus)}`}>
                     {statusLabel(activeItem.lrStatus)}
                     {activeItem.exportCount > 0 ? ` (${activeItem.exportCount} exports)` : ''}
+                    {needsEditPaths.has(activeItem.normalizedPath) ? (
+                      <span className="text-[#D95D24] font-medium"> · Needs Photo Edit</span>
+                    ) : null}
                     {checkedPaths.has(activeItem.normalizedPath) ? (
                       <span className="text-[#15803D] dark:text-[#4ADE80] font-medium">
                         {' '}

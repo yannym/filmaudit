@@ -15,6 +15,7 @@ import {
   FolderOpen,
   Info,
   Moon,
+  Pencil,
   Search,
   Sun,
   X,
@@ -75,6 +76,7 @@ interface ComposeConfig {
   filmHostPath: string;
   catalogHostPath: string;
   cacheHostPath: string;
+  offlineCsvHostPath: string;
   pathAnchor: string;
   port: string;
   thumbSize: string;
@@ -99,6 +101,15 @@ interface WindowWithDirPicker {
 }
 
 const CHANGELOG_ENTRIES: ChangelogEntry[] = [
+  {
+    version: 'v1.10',
+    date: '2026-12-14',
+    notes: [
+      'Added copy-paste OMV Docker Compose YAML pulling directly from github.com/yannym/filmaudit.',
+      'Added Offline Files .csv scan acceleration inside the NAS scanner (/offline-csv mount or browser upload) to jump straight to FILM folders while still generating live thumbnails.',
+      'Added the "Needs Photo Edit" flag (distinct from Checked) across NAS Web UI, SQLite/CSV Mode, Folder Bundles, Lightbox, and CSV exports.',
+    ],
+  },
   {
     version: 'v1.9',
     date: '2026-12-14',
@@ -304,11 +315,12 @@ const PREVIEW_FRAMES: PreviewFrame[] = [
 ];
 
 const DEFAULT_CONFIG: ComposeConfig = {
-  filmHostPath: '/srv/mergerfs/Pool01/YMP/BACKUPS/YMP 2026/FILM',
-  catalogHostPath: '/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/catalogs',
-  cacheHostPath: '/srv/dev-disk-by-uuid-YOUR-SSD/film-auditor/cache',
-  pathAnchor: 'YMP 2026/FILM/',
-  port: '8080',
+  filmHostPath: '/srv/mergerfs/YMP/YMP/BACKUPS',
+  catalogHostPath: '/srv/mergerfs/YMP/YMP/docker/film-auditor/catalogs',
+  cacheHostPath: '/srv/mergerfs/YMP/YMP/docker/film-auditor/cache',
+  offlineCsvHostPath: '/srv/mergerfs/YMP/YMP/docker/film-auditor/offline-csv',
+  pathAnchor: 'BACKUPS/',
+  port: '4220',
   thumbSize: '400',
   scanOnStartup: true,
   timezone: 'America/Los_Angeles',
@@ -316,12 +328,19 @@ const DEFAULT_CONFIG: ComposeConfig = {
 
 function normalizePathClient(rawPath: string, anchor: string): string {
   const clean = rawPath.replace(/\\/g, '/').trim();
-  const cleanAnchor = anchor.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
-  if (cleanAnchor) {
-    const idx = clean.toLowerCase().indexOf(cleanAnchor.toLowerCase());
-    if (idx !== -1) {
-      return clean.slice(idx + cleanAnchor.length).replace(/^\/+/, '').toLowerCase();
+  const lowerClean = clean.toLowerCase();
+  for (const part of anchor.split(',')) {
+    const cleanAnchor = part.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
+    if (cleanAnchor) {
+      const idx = lowerClean.indexOf(cleanAnchor.toLowerCase());
+      if (idx !== -1) {
+        return clean.slice(idx + cleanAnchor.length).replace(/^\/+/, '').toLowerCase();
+      }
     }
+  }
+  const ympMatch = clean.match(/(?:^|\/)(ymp[\s_-]*20\d{2}\/.+)$/i);
+  if (ympMatch) {
+    return ympMatch[1].replace(/^\/+/, '').toLowerCase();
   }
   return clean.replace(/^\/+/, '').toLowerCase();
 }
@@ -407,15 +426,32 @@ export default function App() {
       return new Set();
     }
   });
+  const [needsEditPaths, setNeedsEditPaths] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('film_auditor_needs_edit_paths');
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
 
   // Gallery state (NAS Mode)
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [selectedRoll, setSelectedRoll] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [nasHideChecked, setNasHideChecked] = useState<boolean>(false);
+  const [nasNeedsEditOnly, setNasNeedsEditOnly] = useState<boolean>(false);
   const [nasCheckedIds, setNasCheckedIds] = useState<Set<string>>(() => {
     try {
       const raw = localStorage.getItem('film_auditor_nas_checked');
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const [nasNeedsEditIds, setNasNeedsEditIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('film_auditor_nas_needs_edit');
       return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
     } catch {
       return new Set();
@@ -426,10 +462,10 @@ export default function App() {
 
   // Path Tester state inside Setup Slide 2
   const [lrPathInput, setLrPathInput] = useState<string>(
-    '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+    '/Volumes/YMP/BACKUPS/YMP 2024/FILM/2024-03_Kyoto_Portra400/R01_004_Pontocho.dng'
   );
   const [nasPathInput, setNasPathInput] = useState<string>(
-    '/film/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+    '/film/YMP 2024/FILM/2024-03_Kyoto_Portra400/R01_004_Pontocho.dng'
   );
 
   // Source Explorer state inside Setup Slide 4
@@ -451,11 +487,33 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem(
+        'film_auditor_needs_edit_paths',
+        JSON.stringify(Array.from(needsEditPaths))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [needsEditPaths]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem('film_auditor_nas_checked', JSON.stringify(Array.from(nasCheckedIds)));
     } catch {
       // Ignore storage quota errors
     }
   }, [nasCheckedIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'film_auditor_nas_needs_edit',
+        JSON.stringify(Array.from(nasNeedsEditIds))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [nasNeedsEditIds]);
 
   const supportsDirPicker =
     typeof window !== 'undefined' &&
@@ -546,15 +604,7 @@ export default function App() {
           slide: 0,
           severity: 'warn',
           message:
-            'Cache path still contains placeholder UUID (YOUR-SSD). Replace with your OMV SSD disk UUID.',
-        });
-      }
-      if (cache.startsWith('/srv/mergerfs/')) {
-        warnings.push({
-          slide: 0,
-          severity: 'warn',
-          message:
-            'Cache sits on mergerfs. Move /cache to a local SSD disk for fast SQLite WAL and thumbnail reads.',
+            'Cache path still contains placeholder UUID (YOUR-SSD). Replace with your OMV disk or docker data path.',
         });
       }
       if (film && cache === film) {
@@ -591,7 +641,13 @@ export default function App() {
       });
     } else if (
       lrPathInput.trim() &&
-      !lrPathInput.replace(/\\/g, '/').toLowerCase().includes(anchor.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '').toLowerCase())
+      !anchor
+        .split(',')
+        .some((part) => {
+          const clean = part.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+          return clean && lrPathInput.replace(/\\/g, '/').toLowerCase().includes(clean);
+        }) &&
+      !/(?:^|\/)ymp[\s_-]*20\d{2}\//i.test(lrPathInput.replace(/\\/g, '/'))
     ) {
       warnings.push({
         slide: 1,
@@ -617,16 +673,54 @@ export default function App() {
   );
 
   const generatedEnvFile = useMemo(() => {
-    const safePort = /^\d+$/.test(config.port.trim()) ? config.port.trim() : '8080';
+    const safePort = /^\d+$/.test(config.port.trim()) ? config.port.trim() : '4220';
     const safeThumb = /^\d+$/.test(config.thumbSize.trim()) ? config.thumbSize.trim() : '400';
     return `FILM_HOST_PATH=${config.filmHostPath}
 CATALOG_HOST_PATH=${config.catalogHostPath}
 CACHE_HOST_PATH=${config.cacheHostPath}
+OFFLINE_CSV_HOST_PATH=${config.offlineCsvHostPath}
 HOST_PORT=${safePort}
 PATH_ANCHOR=${config.pathAnchor}
+FILM_FOLDER_FILTER=FILM
+CSV_FOLDER_KEYWORD=FILM
 THUMB_SIZE=${safeThumb}
 SCAN_ON_STARTUP=${config.scanOnStartup ? 'true' : 'false'}
 TZ=${config.timezone}
+`;
+  }, [config]);
+
+  const generatedOmvComposeYaml = useMemo(() => {
+    const safePort = /^\d+$/.test(config.port.trim()) ? config.port.trim() : '4220';
+    const safeThumb = /^\d+$/.test(config.thumbSize.trim()) ? config.thumbSize.trim() : '400';
+    return `services:
+  film-auditor:
+    build: https://github.com/yannym/filmaudit.git#main:film-auditor
+    container_name: film-auditor
+    ports:
+      - "${safePort}:8080"
+    environment:
+      FILM_ROOT: "/film"
+      CATALOG_DIR: "/catalogs"
+      CACHE_DIR: "/cache"
+      OFFLINE_CSV_DIR: "/offline-csv"
+      PATH_ANCHOR: "${config.pathAnchor}"
+      FILM_FOLDER_FILTER: "FILM"
+      CSV_FOLDER_KEYWORD: "FILM"
+      THUMB_SIZE: "${safeThumb}"
+      SCAN_ON_STARTUP: "${config.scanOnStartup ? 'true' : 'false'}"
+      TZ: "${config.timezone}"
+    volumes:
+      - "${config.filmHostPath}:/film:ro"
+      - "${config.catalogHostPath}:/catalogs:ro"
+      - "${config.cacheHostPath}:/cache"
+      - "${config.offlineCsvHostPath}:/offline-csv:ro"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 `;
   }, [config]);
 
@@ -704,6 +798,7 @@ TZ=${config.timezone}
   const filteredFrames = useMemo(() => {
     return PREVIEW_FRAMES.filter((frame) => {
       if (nasHideChecked && nasCheckedIds.has(frame.id)) return false;
+      if (nasNeedsEditOnly && !nasNeedsEditIds.has(frame.id)) return false;
       if (selectedRoll !== 'all' && frame.rollName !== selectedRoll) return false;
       if (filterMode === 'unimported' && frame.lrStatus !== 'unimported') return false;
       if (filterMode === 'imported' && frame.lrStatus !== 'imported') return false;
@@ -719,7 +814,15 @@ TZ=${config.timezone}
       }
       return true;
     });
-  }, [nasHideChecked, nasCheckedIds, filterMode, selectedRoll, searchTerm]);
+  }, [
+    nasHideChecked,
+    nasNeedsEditOnly,
+    nasCheckedIds,
+    nasNeedsEditIds,
+    filterMode,
+    selectedRoll,
+    searchTerm,
+  ]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -759,12 +862,21 @@ TZ=${config.timezone}
   }
 
   function handleToggleCheckPath(normalizedPath: string) {
+    const turningOn = !checkedPaths.has(normalizedPath);
     setCheckedPaths((prev) => {
       const next = new Set(prev);
-      if (next.has(normalizedPath)) next.delete(normalizedPath);
-      else next.add(normalizedPath);
+      if (turningOn) next.add(normalizedPath);
+      else next.delete(normalizedPath);
       return next;
     });
+    if (turningOn) {
+      setNeedsEditPaths((prev) => {
+        if (!prev.has(normalizedPath)) return prev;
+        const next = new Set(prev);
+        next.delete(normalizedPath);
+        return next;
+      });
+    }
   }
 
   function handleSetCheckPaths(normalizedPaths: string[], checked: boolean) {
@@ -776,6 +888,49 @@ TZ=${config.timezone}
       }
       return next;
     });
+    if (checked) {
+      setNeedsEditPaths((prev) => {
+        const next = new Set(prev);
+        for (const p of normalizedPaths) next.delete(p);
+        return next;
+      });
+    }
+  }
+
+  function handleToggleNeedsEditPath(normalizedPath: string) {
+    const turningOn = !needsEditPaths.has(normalizedPath);
+    setNeedsEditPaths((prev) => {
+      const next = new Set(prev);
+      if (turningOn) next.add(normalizedPath);
+      else next.delete(normalizedPath);
+      return next;
+    });
+    if (turningOn) {
+      setCheckedPaths((prev) => {
+        if (!prev.has(normalizedPath)) return prev;
+        const next = new Set(prev);
+        next.delete(normalizedPath);
+        return next;
+      });
+    }
+  }
+
+  function handleSetNeedsEditPaths(normalizedPaths: string[], needsEdit: boolean) {
+    setNeedsEditPaths((prev) => {
+      const next = new Set(prev);
+      for (const p of normalizedPaths) {
+        if (needsEdit) next.add(p);
+        else next.delete(p);
+      }
+      return next;
+    });
+    if (needsEdit) {
+      setCheckedPaths((prev) => {
+        const next = new Set(prev);
+        for (const p of normalizedPaths) next.delete(p);
+        return next;
+      });
+    }
   }
 
   function handleClearCheckedPaths() {
@@ -783,12 +938,21 @@ TZ=${config.timezone}
   }
 
   function toggleNasCheckedId(id: string) {
+    const turningOn = !nasCheckedIds.has(id);
     setNasCheckedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (turningOn) next.add(id);
+      else next.delete(id);
       return next;
     });
+    if (turningOn) {
+      setNasNeedsEditIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
   }
 
   function setNasCheckedMany(ids: string[], checked: boolean) {
@@ -800,6 +964,31 @@ TZ=${config.timezone}
       }
       return next;
     });
+    if (checked) {
+      setNasNeedsEditIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  function toggleNasNeedsEditId(id: string) {
+    const turningOn = !nasNeedsEditIds.has(id);
+    setNasNeedsEditIds((prev) => {
+      const next = new Set(prev);
+      if (turningOn) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+    if (turningOn) {
+      setNasCheckedIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
   }
 
   function replaceThumbnails(next: Record<string, string>) {
@@ -1192,6 +1381,9 @@ TZ=${config.timezone}
           onToggleCheckPath={handleToggleCheckPath}
           onSetCheckPaths={handleSetCheckPaths}
           onClearCheckedPaths={handleClearCheckedPaths}
+          needsEditPaths={needsEditPaths}
+          onToggleNeedsEditPath={handleToggleNeedsEditPath}
+          onSetNeedsEditPaths={handleSetNeedsEditPaths}
         />
       ) : (
       <main id="top" className="max-w-[1440px] mx-auto px-5 py-4">
@@ -1213,6 +1405,12 @@ TZ=${config.timezone}
             <span className="text-[#B91C1C] dark:text-[#F87171]">
               {aggregateStats.unimported} unimported
             </span>
+            {nasNeedsEditIds.size > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#D95D24]">{nasNeedsEditIds.size} needs edit</span>
+              </>
+            )}
             {nasCheckedIds.size > 0 && (
               <>
                 <span aria-hidden="true">·</span>
@@ -1223,7 +1421,7 @@ TZ=${config.timezone}
             )}
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <div className="flex md:hidden items-center gap-1 overflow-x-auto text-[11px]">
               {(['all', 'unimported', 'imported', 'exported', 'zip'] as FilterMode[]).map((id) => (
                 <button
@@ -1240,6 +1438,21 @@ TZ=${config.timezone}
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setNasNeedsEditOnly((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                nasNeedsEditOnly
+                  ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                  : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'
+              }`}
+            >
+              <Pencil className="w-3 h-3" aria-hidden="true" />
+              <span>
+                Needs Photo Edit{nasNeedsEditIds.size > 0 ? ` (${nasNeedsEditIds.size})` : ''}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -1370,6 +1583,7 @@ TZ=${config.timezone}
                     setFilterMode('all');
                     setSelectedRoll('all');
                     setNasHideChecked(false);
+                    setNasNeedsEditOnly(false);
                     setSearchTerm('');
                   }}
                   className="mt-3 px-3 py-1.5 text-[11px] font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded cursor-pointer"
@@ -1381,11 +1595,14 @@ TZ=${config.timezone}
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
                 {filteredFrames.map((frame, idx) => {
                   const isChecked = nasCheckedIds.has(frame.id);
+                  const isNeedsEdit = nasNeedsEditIds.has(frame.id);
                   return (
                     <div
                       key={frame.id}
                       className={`group bg-white dark:bg-[#161614] border rounded overflow-hidden flex flex-col justify-between transition-colors ${
-                        isChecked
+                        isNeedsEdit
+                          ? 'border-[#D95D24]/60'
+                          : isChecked
                           ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40'
                           : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'
                       }`}
@@ -1431,6 +1648,14 @@ TZ=${config.timezone}
                           <span className={statusTextClass(frame.lrStatus)}>
                             {statusLabel(frame.lrStatus)}
                           </span>
+                          {isNeedsEdit && (
+                            <>
+                              <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="text-[#D95D24] font-medium">Needs Photo Edit</span>
+                            </>
+                          )}
                           {isChecked && (
                             <>
                               <span className="text-[#9E9D99] dark:text-[#575653]" aria-hidden="true">
@@ -1451,18 +1676,33 @@ TZ=${config.timezone}
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => toggleNasCheckedId(frame.id)}
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            isChecked
-                              ? 'bg-[#15803D] text-white border-[#15803D]'
-                              : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5" aria-hidden="true" />
-                          <span>{isChecked ? 'Checked' : 'Check'}</span>
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => toggleNasNeedsEditId(frame.id)}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              isNeedsEdit
+                                ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                                : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24] hover:text-[#D95D24]'
+                            }`}
+                          >
+                            <Pencil className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>{isNeedsEdit ? 'Needs Edit' : 'Edit'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleNasCheckedId(frame.id)}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              isChecked
+                                ? 'bg-[#15803D] text-white border-[#15803D]'
+                                : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#15803D] hover:text-[#15803D] dark:hover:text-[#4ADE80]'
+                            }`}
+                          >
+                            <Check className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>{isChecked ? 'Checked' : 'Check'}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1675,6 +1915,20 @@ TZ=${config.timezone}
                     />
                   </div>
 
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">
+                      Optional Offline Files .csv Directory (Read-Only :ro, speeds up scan discovery)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.offlineCsvHostPath}
+                      onChange={(e) =>
+                        setConfig({ ...config, offlineCsvHostPath: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 font-mono text-[11px] bg-[#F6F6F4] dark:bg-[#0D0D0C] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]"
+                    />
+                  </div>
+
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-medium mb-1">Web UI Port</label>
@@ -1758,27 +2012,29 @@ TZ=${config.timezone}
                       type="button"
                       onClick={() => {
                         setLrPathInput(
-                          '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+                          '/Volumes/YMP/BACKUPS/YMP 2024/FILM/2024-03_Kyoto_Portra400/R01_004_Pontocho.dng'
                         );
-                        setNasPathInput('/film/2026-03_Kyoto_Portra400/R01_004_Pontocho.dng');
+                        setNasPathInput(
+                          '/film/YMP 2024/FILM/2024-03_Kyoto_Portra400/R01_004_Pontocho.dng'
+                        );
                       }}
                       className="px-2 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
                     >
-                      Test Mac Volume
+                      Test YMP 2024
                     </button>
                     <button
                       type="button"
                       onClick={() => {
                         setLrPathInput(
-                          '/Volumes/YMP/BACKUPS/YMP 2026/FILM/2026-03_Kyoto_Portra400/R01_019_Kissa_Dusk.dng'
+                          '/Volumes/Extreme 1/YMP 2022/FILM/2022-09_Coast_HP5/R01_019_Kissa_Dusk.dng'
                         );
                         setNasPathInput(
-                          '/film/2026-03_Kyoto_Portra400/Kyoto_Night_Scans.zip!R01_019_Kissa_Dusk.dng'
+                          '/film/YMP 2022/FILM/2022-09_Coast_HP5/Coast_Scans.zip!R01_019_Kissa_Dusk.dng'
                         );
                       }}
                       className="px-2 py-1 text-[11px] border border-[#D8D8D4] dark:border-[#2C2C29] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] cursor-pointer"
                     >
-                      Test Inside Zip
+                      Test YMP 2022 Zip
                     </button>
                   </div>
                 </div>
@@ -1788,51 +2044,59 @@ TZ=${config.timezone}
               {setupSlide === 2 && (
                 <div className="space-y-3">
                   <p className="text-[#575653] dark:text-[#969590]">
-                    Yes — the container runs directly on your OMV NAS over local{' '}
-                    <code className="font-mono">mergerfs</code>, while your Mac browses{' '}
-                    <code className="font-mono">http://omv.local:{config.port || '8080'}</code>.
-                    Your NAS paths stay in a gitignored <code className="font-mono">.env</code> file
-                    so <code className="font-mono">git pull</code> stays conflict-free.
+                    Paste this Compose YAML directly into{' '}
+                    <strong className="font-medium text-[#181816] dark:text-white">
+                      OMV → Services → Compose → Files
+                    </strong>
+                    . It builds straight from{' '}
+                    <code className="font-mono">github.com/yannym/filmaudit</code>, runs over local{' '}
+                    <code className="font-mono">mergerfs</code> with live thumbnails, and uses
+                    Offline Files <code className="font-mono">.csv</code> exports (mounted at{' '}
+                    <code className="font-mono">/offline-csv</code> or uploaded in Setup) to jump
+                    straight to film roll folders.
                   </p>
 
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-medium">
-                      1. Publish bundle to github.com/yannym/filmaudit (from Mac)
+                  <div className="bg-[#141413] text-[#F4F4F1] rounded border border-[#2C2C2A] overflow-hidden">
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-[#2C2C2A]">
+                      <span className="font-mono text-[11px] text-[#A3A29E]">
+                        compose.yml (OMV Compose — pulls directly from GitHub)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('omv_compose', generatedOmvComposeYaml)}
+                        className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-[#D95D24] text-white rounded hover:opacity-90 cursor-pointer"
+                      >
+                        {copiedKey === 'omv_compose' ? (
+                          <>
+                            <Check className="w-3 h-3" aria-hidden="true" />
+                            <span>Copied YAML</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>Copy Compose YAML</span>
+                          </>
+                        )}
+                      </button>
                     </div>
-                    <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
-                      {`unzip film-auditor-docker.zip && cd film-auditor
-git init && git add . && git commit -m "Initial Film Auditor"
-git branch -M main && git remote add origin https://github.com/yannym/filmaudit.git
-git push -u origin main`}
+                    <pre className="p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-60">
+                      <code>{generatedOmvComposeYaml}</code>
                     </pre>
                   </div>
 
                   <div className="space-y-1">
                     <div className="text-[11px] font-medium">
-                      2. Clone on OMV NAS, write .env, and start Docker Compose
+                      Sync .lrcat copies from Mac (after deploying Compose)
                     </div>
                     <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
-                      {`git clone https://github.com/yannym/filmaudit.git && cd filmaudit
-mkdir -p catalogs cache
-# Paste your .env below into .env, then run:
-docker compose up -d --build`}
-                    </pre>
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-medium">
-                      3. Sync .lrcat copies from Mac (and update later with git pull)
-                    </div>
-                    <pre className="p-2.5 rounded bg-[#141413] text-[#E8E8E3] font-mono text-[11px] overflow-x-auto">
-                      {`rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:${config.catalogHostPath}/
-# On OMV later: git pull && docker compose up -d --build`}
+                      {`rsync -av --delete ~/Pictures/Lightroom/*.lrcat omv.local:${config.catalogHostPath}/`}
                     </pre>
                   </div>
 
                   <div className="bg-[#141413] text-[#F4F4F1] rounded border border-[#2C2C2A] overflow-hidden">
                     <div className="flex items-center justify-between px-3 py-2 border-b border-[#2C2C2A]">
                       <span className="font-mono text-[11px] text-[#A3A29E]">
-                        .env (OMV NAS local config — gitignored)
+                        Optional .env (if running via git clone + docker compose up)
                       </span>
                       <button
                         type="button"
@@ -1852,7 +2116,7 @@ docker compose up -d --build`}
                         )}
                       </button>
                     </div>
-                    <pre className="p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-40">
+                    <pre className="p-3 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-32">
                       <code>{generatedEnvFile}</code>
                     </pre>
                   </div>
@@ -2086,6 +2350,9 @@ docker compose up -d --build`}
             <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-[11px] text-[#C7C6C2] font-mono">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span>{statusLabel(filteredFrames[lightboxIdx].lrStatus)}</span>
+                {nasNeedsEditIds.has(filteredFrames[lightboxIdx].id) && (
+                  <span className="text-[#FB923C]">· Needs Photo Edit</span>
+                )}
                 {nasCheckedIds.has(filteredFrames[lightboxIdx].id) && (
                   <span className="text-[#4ADE80]">· Checked (Confirmed Exported)</span>
                 )}
@@ -2099,6 +2366,22 @@ docker compose up -d --build`}
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => toggleNasNeedsEditId(filteredFrames[lightboxIdx].id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                    nasNeedsEditIds.has(filteredFrames[lightboxIdx].id)
+                      ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                      : 'border-[#3F3F3C] hover:bg-[#272725]'
+                  }`}
+                >
+                  <Pencil className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {nasNeedsEditIds.has(filteredFrames[lightboxIdx].id)
+                      ? 'Needs Photo Edit'
+                      : 'Needs Edit'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => toggleNasCheckedId(filteredFrames[lightboxIdx].id)}

@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -19,6 +20,8 @@ import urllib.parse
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+YMP_YEAR_RE = re.compile(r"(?:^|/)(ymp[\s_-]*20\d{2}/.+)$", re.IGNORECASE)
 
 IMAGE_EXTENSIONS = {
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf",
@@ -63,14 +66,16 @@ class AuditRecord:
 
 def normalize_path(raw_path: str, anchor: str) -> str:
     clean = raw_path.replace("\\", "/").strip()
-    clean_anchor = anchor.replace("\\", "/").strip().strip("/")
-    if clean_anchor:
-        lower_clean = clean.lower()
-        lower_anchor = clean_anchor.lower()
-        idx = lower_clean.find(lower_anchor)
-        if idx != -1:
-            suffix = clean[idx + len(clean_anchor):].lstrip("/")
-            return suffix.lower()
+    lower_clean = clean.lower()
+    for part in anchor.split(","):
+        clean_anchor = part.replace("\\", "/").strip().strip("/")
+        if clean_anchor:
+            idx = lower_clean.find(clean_anchor.lower())
+            if idx != -1:
+                return clean[idx + len(clean_anchor):].lstrip("/").lower()
+    ymp_match = YMP_YEAR_RE.search(clean)
+    if ymp_match:
+        return ymp_match.group(1).lstrip("/").lower()
     return clean.lstrip("/").lower()
 
 
@@ -123,11 +128,13 @@ def load_lightroom_index(catalog_dir: Path, anchor: str) -> dict[str, tuple[int,
 
 
 def is_ignored_name(name: str) -> bool:
-    base = Path(name).name
+    p = Path(name)
+    base = p.name
     return (
         base.startswith("._")
         or base in {".DS_Store", "Thumbs.db"}
-        or "__MACOSX" in Path(name).parts
+        or base.lower().endswith(".lrdata")
+        or "__MACOSX" in p.parts
     )
 
 
@@ -135,13 +142,23 @@ def scan_filesystem(
     film_root: Path,
     lr_index: dict[str, tuple[int, str]],
     anchor: str,
+    folder_keyword: str = "FILM",
 ) -> list[AuditRecord]:
     records: list[AuditRecord] = []
     if not film_root.exists():
         raise FileNotFoundError(f"FILM_ROOT does not exist: {film_root}")
 
+    keywords = [k.strip().lower() for k in folder_keyword.split(",") if k.strip()]
+    root_has_kw = any(kw in film_root.name.lower() for kw in keywords)
+
     for root, dirs, files in os.walk(film_root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__MACOSX")
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not d.startswith(".")
+            and d != "__MACOSX"
+            and not d.lower().endswith(".lrdata")
+        )
         root_path = Path(root)
 
         for fname in sorted(files):
@@ -151,6 +168,10 @@ def scan_filesystem(
 
             ext = fpath.suffix.lower()
             rel_from_root = fpath.relative_to(film_root).as_posix()
+            if keywords and not root_has_kw:
+                parts = [p.lower() for p in Path(rel_from_root).parent.parts]
+                if not any(kw in part for part in parts for kw in keywords):
+                    continue
 
             if ext == ".zip":
                 roll_name = fpath.parent.relative_to(film_root).as_posix()
@@ -245,14 +266,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Audit film scans against Lightroom .lrcat files.")
     parser.add_argument("--film", default=os.getenv("FILM_ROOT", "/film"), help="Film root directory")
     parser.add_argument("--catalogs", default=os.getenv("CATALOG_DIR", "/catalogs"), help="Directory containing .lrcat copies")
-    parser.add_argument("--anchor", default=os.getenv("PATH_ANCHOR", "YMP 2026/FILM/"), help="Shared path anchor for normalization")
+    parser.add_argument("--anchor", default=os.getenv("PATH_ANCHOR", "BACKUPS/"), help="Shared path anchor for normalization")
+    parser.add_argument("--folder-keyword", default=os.getenv("FILM_FOLDER_FILTER", "FILM"), help="Only audit folders containing this keyword (empty = all)")
     parser.add_argument("--format", choices=["summary", "csv", "json"], default="summary", help="Output format")
     parser.add_argument("--out", default="", help="Optional output file path (defaults to stdout)")
     parser.add_argument("--only-gaps", action="store_true", help="Only output unimported or never-exported files")
     args = parser.parse_args()
 
     lr_index = load_lightroom_index(Path(args.catalogs), args.anchor)
-    records = scan_filesystem(Path(args.film), lr_index, args.anchor)
+    records = scan_filesystem(Path(args.film), lr_index, args.anchor, args.folder_keyword)
 
     if args.only_gaps:
         output_records = [r for r in records if r.lr_status != "exported"]
