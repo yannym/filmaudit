@@ -22,25 +22,25 @@
 <body class="bg-[#F6F6F4] dark:bg-[#0D0D0C] text-[#181816] dark:text-[#ECECE8] transition-colors duration-150"
       x-data="filmAuditor()"
       x-init="init()"
-      @keydown.window.escape="lightbox = null; showSetup = false; showChangelog = false; showScanModal = false; showConfirmScanModal = false; showConfirmCancelModal = false"
+      @keydown.window.escape="lightbox = null; showSetup = false; showChangelog = false; showScanModal = false; showConfirmScanModal = false; showConfirmCancelModal = false; showFilterMenu = false; showImportMenu = false"
       @keydown.window.arrow-right="nextFrame()"
       @keydown.window.arrow-left="prevFrame()">
 
   <!-- Compact Single-Row Header -->
   <header class="sticky top-0 z-30 bg-[#F6F6F4]/95 dark:bg-[#0D0D0C]/95 backdrop-blur border-b border-[#E5E5E2] dark:border-[#242422]">
-    <div class="max-w-[1440px] mx-auto px-5 h-12 flex items-center justify-between gap-6">
+    <div class="max-w-[1440px] mx-auto px-5 h-12 flex items-center justify-between gap-4">
       <a href="/" class="font-display font-semibold text-sm tracking-tight whitespace-nowrap shrink-0">
         Film Auditor
       </a>
 
-      <nav class="hidden md:flex items-center gap-2 text-xs">
+      <nav class="hidden md:flex items-center gap-1.5 text-xs overflow-x-auto py-1">
         <template x-for="tab in filterTabs" :key="tab.id">
           <button @click="toggleStatus(tab.id, $event)"
                   :class="isStatusActive(tab.id)
                     ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium shadow-xs'
                     : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white bg-transparent hover:bg-black/5 dark:hover:bg-white/5'"
-                  class="px-2.5 py-1 rounded transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5"
-                  :title="tab.id === 'all' ? 'Show all frames' : 'Click to filter. Toggle multiple with Multi-Filter'">
+                  class="px-2.5 py-1 rounded transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 shrink-0"
+                  :title="tab.id === 'all' ? 'Show all frames' : 'Click to filter (hold Shift or enable Multi to combine filters)'">
             <span x-text="tab.label"></span>
             <span x-show="tab.id === 'unexported' && summary.unexported" class="font-mono text-[10px] opacity-80" x-text="summary.unexported"></span>
             <span x-show="tab.id === 'unimported' && summary.unimported" class="font-mono text-[10px] opacity-80" x-text="summary.unimported"></span>
@@ -50,13 +50,14 @@
           </button>
         </template>
 
-        <!-- Multi-Filter Mode Toggle -->
-        <label class="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] cursor-pointer pl-2 border-l border-[#E5E5E2] dark:border-[#2C2C29]">
-          <input type="checkbox" x-model="multiSelectFilters" class="accent-[#D95D24] rounded cursor-pointer" />
-          <span class="whitespace-nowrap">Multi-Filter</span>
-        </label>
+        <button @click="multiSelectFilters = !multiSelectFilters"
+                :class="multiSelectFilters ? 'bg-[#D95D24]/15 text-[#D95D24] border-[#D95D24]/40 font-medium' : 'border-[#D8D8D4] dark:border-[#2C2C29] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'"
+                class="ml-1 px-2 py-1 text-[11px] border rounded whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Allow selecting multiple status filters at the same time">
+          Multi
+        </button>
         <button x-show="!isStatusActive('all')" @click="clearAllStatusFilters()"
-                class="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1">
+                class="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1 whitespace-nowrap shrink-0">
           Reset
         </button>
       </nav>
@@ -88,8 +89,8 @@
 
   <main class="max-w-[1440px] mx-auto px-5 py-4">
     <!-- Quiet Utility Bar -->
-    <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E5E5E2] dark:border-[#242422]">
-      <div class="flex flex-wrap items-center gap-2.5 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
+    <div class="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-[#E5E5E2] dark:border-[#242422]">
+      <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#6B6A66] dark:text-[#969590]">
         <span x-text="summary.total_rolls + ' rolls'"></span>
         <span>·</span>
         <span x-text="summary.total_files + ' frames'"></span>
@@ -103,72 +104,132 @@
         <span>·</span>
         <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="summary.imported + ' imported'"></span>
         <span>·</span>
-        <span class="text-[#B91C1C] dark:text-[#F87171]" x-text="summary.unimported + ' unimported'"></span>
+        <span :class="summary.unimported > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''" x-text="summary.unimported + ' unimported'"></span>
         <template x-if="(summary.needs_edit_count || 0) > 0">
           <span>· <span class="text-[#D95D24]" x-text="summary.needs_edit_count + ' needs edit'"></span></span>
         </template>
         <template x-if="(summary.checked_count || 0) > 0">
           <span>· <span class="text-[#15803D] dark:text-[#4ADE80]" x-text="summary.checked_count + ' checked'"></span></span>
         </template>
-        <template x-if="(summary.rejected_count || 0) > 0">
-          <span>· <span x-text="summary.rejected_count + ' rejected'"></span></span>
+        <template x-if="selectedStatuses.filter(s => s !== 'all').length > 1">
+          <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FFF7ED] dark:bg-[#2A170B] border border-[#D95D24]/30 text-[#9A3412] dark:text-[#FDBA74]">
+            <span x-text="selectedStatuses.filter(s => s !== 'all').length + ' active'"></span>
+            <button @click="clearAllStatusFilters()" class="hover:underline font-semibold cursor-pointer">×</button>
+          </span>
         </template>
-        <template x-if="(summary.jpg_dup_count || 0) > 0">
-          <span>· <span x-text="summary.jpg_dup_count + ' jpg dup'"></span></span>
-        </template>
-        <template x-if="summary.csv_meta && summary.csv_meta.mode === 'csv_accelerated'">
-          <span>· <span x-text="'CSV fast index (' + summary.csv_meta.matched_nas_dirs + ' dirs)'"></span></span>
-        </template>
-        <span>·</span>
-        <a :href="exportCsvUrl()" class="underline underline-offset-2 hover:text-[#181816] dark:hover:text-white">CSV gaps</a>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-        <label class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
-          <span x-text="uploadingCsv ? ('Uploading ' + uploadPct + '%') : ('Upload CSV' + ((summary.offline_csv || []).length ? ' (' + summary.offline_csv.length + ')' : ''))"></span>
-          <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
-        </label>
+        <!-- Files / Import Dropdown Menu -->
+        <div class="relative" @click.outside="showImportMenu = false">
+          <button type="button"
+                  @click="showImportMenu = !showImportMenu; showFilterMenu = false"
+                  :class="showImportMenu ? 'border-[#181816] dark:border-[#ECECE8] bg-white dark:bg-[#1A1A18]' : 'border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] hover:border-[#181816] dark:hover:border-[#6B6A66]'"
+                  class="px-2.5 py-1 text-[11px] font-medium border rounded inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+            <svg class="w-3.5 h-3.5 text-[#D95D24]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>
+            <span>Import &amp; Export</span>
+            <span x-show="((summary.offline_csv || []).length + catalogCount()) > 0"
+                  class="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]"
+                  x-text="'(' + ((summary.offline_csv || []).length + catalogCount()) + ')'"></span>
+          </button>
 
-        <label class="px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
-          <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : ('Upload .lrcat' + (catalogCount() ? ' (' + catalogCount() + ')' : ''))"></span>
-          <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
-        </label>
+          <div x-cloak x-show="showImportMenu"
+               class="absolute right-0 mt-1.5 w-72 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg shadow-lg p-3 z-40 space-y-2.5 text-xs">
+            <div class="flex items-center justify-between border-b border-[#E5E5E2] dark:border-[#242422] pb-2">
+              <span class="font-medium text-[11px] uppercase tracking-wide text-[#6B6A66] dark:text-[#969590]">Catalogs &amp; CSV</span>
+              <button @click="showImportMenu = false" class="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer">Close</button>
+            </div>
 
-        <button @click="toggleUnexportedOnly()"
-                :class="isStatusActive('unexported') ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'"
-                class="px-2.5 py-1 text-[11px] font-medium border rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer"
-                title="Toggle Unexported files filter (both unimported scans and scans imported with 0 exports)">
-          <span x-text="'Unexported' + (summary.unexported ? ' (' + summary.unexported + ')' : '')"></span>
-        </button>
+            <label class="w-full px-2.5 py-1.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] rounded hover:border-[#D95D24] flex items-center justify-between cursor-pointer">
+              <span x-text="uploadingCsv ? ('Uploading ' + uploadPct + '%') : 'Upload Offline CSV'"></span>
+              <span class="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]" x-text="(summary.offline_csv || []).length + ' saved'"></span>
+              <input type="file" accept=".csv,.tsv,.txt" multiple class="sr-only" @change="uploadOfflineCsv($event)" />
+            </label>
 
-        <div x-show="selectedStatuses.filter(s => s !== 'all').length > 1" class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#FFF7ED] dark:bg-[#2A170B] border border-[#D95D24]/30 text-[11px] text-[#9A3412] dark:text-[#FDBA74]">
-          <span x-text="selectedStatuses.filter(s => s !== 'all').length + ' filters active'"></span>
-          <button @click="clearAllStatusFilters()" class="hover:underline font-semibold cursor-pointer">×</button>
+            <label class="w-full px-2.5 py-1.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] rounded hover:border-[#D95D24] flex items-center justify-between cursor-pointer">
+              <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : 'Upload .lrcat Catalog'"></span>
+              <span class="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]" x-text="catalogCount() + ' loaded'"></span>
+              <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
+            </label>
+
+            <template x-if="summary.csv_meta && summary.csv_meta.mode === 'csv_accelerated'">
+              <div class="text-[10px] font-mono text-[#15803D] dark:text-[#4ADE80]"
+                   x-text="'CSV fast index active (' + summary.csv_meta.matched_nas_dirs + ' dirs)'"></div>
+            </template>
+
+            <div class="pt-1 border-t border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between">
+              <a :href="exportCsvUrl()" class="text-[11px] font-medium text-[#D95D24] hover:underline">
+                Download CSV Gaps Report
+              </a>
+              <button @click="showImportMenu = false; openScanModal()" class="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer">
+                Manage in Scan
+              </button>
+            </div>
+          </div>
         </div>
 
-        <select x-model="flagFilter" @change="applyWorkspaceFilters()" aria-label="Lightroom pick/reject filter"
-                class="px-2 py-1 text-[11px] bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] rounded focus:outline-none focus:border-[#D95D24]">
-          <option value="exclude_rejected">Exclude Rejected</option>
-          <option value="unflagged">Unflagged Only</option>
-          <option value="picked">Picked Only</option>
-          <option value="rejected">Rejected Only</option>
-          <option value="all">All Flags</option>
-        </select>
+        <!-- Secondary Filters Dropdown Menu -->
+        <div class="relative" @click.outside="showFilterMenu = false">
+          <button type="button"
+                  @click="showFilterMenu = !showFilterMenu; showImportMenu = false"
+                  :class="showFilterMenu || activeSecondaryFilterCount() > 0 ? 'border-[#D95D24] text-[#D95D24] bg-white dark:bg-[#1A1A18]' : 'border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] hover:border-[#181816] dark:hover:border-[#6B6A66]'"
+                  class="px-2.5 py-1 text-[11px] font-medium border rounded inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/></svg>
+            <span>Filters</span>
+            <span x-show="activeSecondaryFilterCount() > 0"
+                  class="px-1 rounded bg-[#D95D24] text-white font-mono text-[10px]"
+                  x-text="activeSecondaryFilterCount()"></span>
+          </button>
 
-        <select x-model="extFilter" @change="applyWorkspaceFilters()" aria-label="File extension filter"
-                class="px-2 py-1 text-[11px] font-mono bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] rounded focus:outline-none focus:border-[#D95D24]">
-          <option value="all">All Types</option>
-          <template x-for="item in (summary.available_extensions || [])" :key="item.ext">
-            <option :value="item.ext" x-text="item.ext.toUpperCase() + ' (' + item.count + ')'"></option>
-          </template>
-        </select>
+          <div x-cloak x-show="showFilterMenu"
+               class="absolute right-0 mt-1.5 w-72 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg shadow-lg p-3.5 z-40 space-y-3 text-xs">
+            <div class="flex items-center justify-between border-b border-[#E5E5E2] dark:border-[#242422] pb-2">
+              <span class="font-medium text-[11px] uppercase tracking-wide text-[#6B6A66] dark:text-[#969590]">View Filters</span>
+              <button @click="clearAllStatusFilters()" class="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer">Reset All</button>
+            </div>
 
-        <button @click="toggleSkipJpgDups()"
-                :class="skipJpgDups ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] border-[#181816] dark:border-[#ECECE8]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2]'"
-                class="px-2.5 py-1 text-[11px] font-medium border rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
-          <span x-text="skipJpgDups ? 'Skip JPG Dups' : 'Show JPG Dups'"></span>
-        </button>
+            <label class="block space-y-1">
+              <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] block">Lightroom Pick / Reject</span>
+              <select x-model="flagFilter" @change="applyWorkspaceFilters()" aria-label="Lightroom pick/reject filter"
+                      class="w-full px-2 py-1.5 text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]">
+                <option value="exclude_rejected">Exclude Rejected</option>
+                <option value="unflagged">Unflagged Only</option>
+                <option value="picked">Picked Only</option>
+                <option value="rejected">Rejected Only</option>
+                <option value="all">All Flags</option>
+              </select>
+            </label>
 
+            <label class="block space-y-1">
+              <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] block">File Type</span>
+              <select x-model="extFilter" @change="applyWorkspaceFilters()" aria-label="File extension filter"
+                      class="w-full px-2 py-1.5 text-[11px] font-mono bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24]">
+                <option value="all">All Types</option>
+                <template x-for="item in (summary.available_extensions || [])" :key="item.ext">
+                  <option :value="item.ext" x-text="item.ext.toUpperCase() + ' (' + item.count + ')'"></option>
+                </template>
+              </select>
+            </label>
+
+            <div class="pt-1 space-y-2 border-t border-[#E5E5E2] dark:border-[#242422]">
+              <button type="button" @click="toggleSkipJpgDups()"
+                      class="w-full flex items-center justify-between py-1 text-[11px] cursor-pointer">
+                <span>Skip JPG Duplicates <span class="font-mono text-[#6B6A66]" x-show="summary.jpg_dup_count" x-text="'(' + summary.jpg_dup_count + ')'"></span></span>
+                <span :class="skipJpgDups ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]' : 'bg-[#E5E5E2] dark:bg-[#2C2C29] text-[#6B6A66]'"
+                      class="px-2 py-0.5 rounded font-mono text-[10px]" x-text="skipJpgDups ? 'ON' : 'OFF'"></span>
+              </button>
+
+              <button type="button" @click="multiSelectFilters = !multiSelectFilters"
+                      class="w-full flex items-center justify-between py-1 text-[11px] cursor-pointer">
+                <span>Multi-Select Status Tabs</span>
+                <span :class="multiSelectFilters ? 'bg-[#D95D24] text-white' : 'bg-[#E5E5E2] dark:bg-[#2C2C29] text-[#6B6A66]'"
+                      class="px-2 py-0.5 rounded font-mono text-[10px]" x-text="multiSelectFilters ? 'ON' : 'OFF'"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Hide Checked Toggle -->
         <button @click="toggleHideChecked()"
                 :class="hideChecked ? 'bg-[#15803D] text-white border-[#15803D]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2]'"
                 class="px-2.5 py-1 text-[11px] font-medium border rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer">
@@ -1195,7 +1256,6 @@
         rolls: [],
         activeRoll: null,
         frames: [],
-        statusFilter: 'all',
         selectedStatuses: ['all'],
         multiSelectFilters: false,
         flagFilter: 'exclude_rejected',
@@ -1204,6 +1264,8 @@
         hideChecked: false,
         searchQuery: '',
         lightbox: null,
+        showFilterMenu: false,
+        showImportMenu: false,
         showSetup: false,
         setupSlide: 0,
         showScanModal: false,
@@ -1366,21 +1428,24 @@
             }
           }
           this.selectedStatuses = list;
-          this.statusFilter = this.getStatusQueryParam();
           await this.applyWorkspaceFilters();
         },
-        async toggleUnexportedOnly() {
-          await this.toggleStatus('unexported', null);
+        activeSecondaryFilterCount() {
+          let n = 0;
+          if (this.flagFilter !== 'exclude_rejected') n++;
+          if (this.extFilter !== 'all') n++;
+          if (!this.skipJpgDups) n++;
+          if (this.multiSelectFilters) n++;
+          return n;
         },
         async clearAllStatusFilters() {
           this.selectedStatuses = ['all'];
-          this.statusFilter = 'all';
           this.searchQuery = '';
-          if (this.flagFilter !== 'exclude_rejected' && this.flagFilter !== 'all') {
-            this.flagFilter = 'exclude_rejected';
-          }
+          this.flagFilter = 'exclude_rejected';
           this.extFilter = 'all';
+          this.skipJpgDups = true;
           this.hideChecked = false;
+          this.showFilterMenu = false;
           await this.applyWorkspaceFilters();
         },
         isAllRollsSelected() {
@@ -1457,9 +1522,6 @@
         async toggleSkipJpgDups() {
           this.skipJpgDups = !this.skipJpgDups;
           await this.applyWorkspaceFilters();
-        },
-        async setFilter(tabId) {
-          await this.toggleStatus(tabId, null);
         },
         async toggleHideChecked() {
           this.hideChecked = !this.hideChecked;

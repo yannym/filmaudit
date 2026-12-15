@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
   Check,
   CheckCheck,
+  ChevronDown,
   Database,
   Download,
   EyeOff,
@@ -17,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import type {
@@ -185,6 +187,34 @@ export function SqliteAuditWorkspace({
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [visibleLimit, setVisibleLimit] = useState<number>(120);
   const [activeItem, setActiveItem] = useState<SqliteAuditedFile | null>(null);
+  const [showFilterMenu, setShowFilterMenu] = useState<boolean>(false);
+  const [showSourcesMenu, setShowSourcesMenu] = useState<boolean>(false);
+  const filterMenuRef = useRef<HTMLDivElement | null>(null);
+  const sourcesMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setShowFilterMenu(false);
+        setShowSourcesMenu(false);
+      }
+    }
+    function handleClickOutside(e: MouseEvent) {
+      const target = e.target as Node;
+      if (filterMenuRef.current && !filterMenuRef.current.contains(target)) {
+        setShowFilterMenu(false);
+      }
+      if (sourcesMenuRef.current && !sourcesMenuRef.current.contains(target)) {
+        setShowSourcesMenu(false);
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, []);
 
   const computedDateRange = useMemo(() => {
     if (datePreset === 'custom') {
@@ -278,7 +308,9 @@ export function SqliteAuditWorkspace({
     for (const [key, files] of map.entries()) {
       const exported = files.filter((f) => f.lrStatus === 'exported').length;
       const imported = files.filter((f) => f.lrStatus === 'imported').length;
-      const unimported = files.filter((f) => f.lrStatus === 'unimported').length;
+      const unimported = files.filter(
+        (f) => f.lrStatus === 'unimported' && !checkedPaths.has(f.normalizedPath)
+      ).length;
       const checked = files.filter((f) => checkedPaths.has(f.normalizedPath)).length;
       const needsEdit = files.filter((f) => needsEditPaths.has(f.normalizedPath)).length;
       const remainingGaps = files.filter(
@@ -334,6 +366,28 @@ export function SqliteAuditWorkspace({
         : null,
     [folderBundles, focusedBundleKey]
   );
+
+  const rollUnimportedMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!result) return counts;
+    for (const f of result.files) {
+      if (f.lrStatus === 'unimported' && !checkedPaths.has(f.normalizedPath)) {
+        counts.set(f.rollName, (counts.get(f.rollName) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [result, checkedPaths]);
+
+  const remainingUnimportedTotal = useMemo(() => {
+    if (!result) return 0;
+    let total = 0;
+    for (const f of result.files) {
+      if (f.lrStatus === 'unimported' && !checkedPaths.has(f.normalizedPath)) {
+        total += 1;
+      }
+    }
+    return total;
+  }, [result, checkedPaths]);
 
   function resetAllFilters() {
     onResetStatusFilters();
@@ -475,7 +529,7 @@ export function SqliteAuditWorkspace({
           </span>
           <span aria-hidden="true">·</span>
           <span className="text-[#B91C1C] dark:text-[#F87171]">
-            {result.stats.unimported.toLocaleString()} unimported
+            {remainingUnimportedTotal.toLocaleString()} unimported
           </span>
           {needsEditInAuditCount > 0 && (
             <>
@@ -518,75 +572,150 @@ export function SqliteAuditWorkspace({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          {canRescanNow && (
-            <>
-              <label className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#D95D24] whitespace-nowrap shrink-0 cursor-pointer">
-                <Plus className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
-                <span>Add .lrcat &amp; Re-scan</span>
-                <input
-                  type="file"
-                  multiple
-                  accept=".lrcat,.db,.sqlite"
-                  className="sr-only"
-                  onChange={(e) => {
-                    const list = Array.from(e.target.files ?? []);
-                    if (list.length > 0) onAddCatalogsAndRescan(list);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-
-              <button
-                type="button"
-                disabled={runningAudit}
-                onClick={onRescanNow}
-                title="Re-scan Offline DB against all loaded catalogs"
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${runningAudit ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{runningAudit ? 'Scanning...' : 'Re-scan'}</span>
-              </button>
-            </>
-          )}
-
-          {/* Lightweight Preview Scans (select roll files directly — zero 60k directory upload prompt) */}
-          <label
-            title="Select JPG, TIFF, or DNG files from a roll folder to preview thumbnails without uploading .lrdata"
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#D95D24] whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ImageIcon className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
-            <span>
-              {loadingPreviews
-                ? 'Loading Previews...'
-                : loadedPreviewCount > 0
-                ? `${loadedPreviewCount} Previews · + Scans`
-                : 'Preview Scans'}
-            </span>
-            <input
-              type="file"
-              multiple
-              accept=".jpg,.jpeg,.tif,.tiff,.dng,.png,.webp"
-              className="sr-only"
-              onChange={(e) => {
-                const list = Array.from(e.target.files ?? []);
-                if (list.length > 0) onLoadScanFiles(list);
-                e.target.value = '';
-              }}
-            />
-          </label>
-
-          {supportsDirPicker && (
+          {/* Catalogs & Previews Dropdown Menu */}
+          <div className="relative" ref={sourcesMenuRef}>
             <button
               type="button"
-              disabled={loadingPreviews}
-              onClick={onLinkLrdataOnDemand}
-              title="Link Previews.lrdata or Smart Previews.lrdata directly via browser handle (reads only needed thumbnails on demand)"
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#D95D24] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => {
+                setShowSourcesMenu((prev) => !prev);
+                setShowFilterMenu(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                showSourcesMenu
+                  ? 'border-[#D95D24] text-[#D95D24] bg-white dark:bg-[#1A1A18]'
+                  : 'border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] hover:border-[#181816] dark:hover:border-[#6B6A66]'
+              }`}
             >
-              <span>Link .lrdata</span>
+              <Database className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
+              <span>Catalogs &amp; Previews</span>
+              <ChevronDown className="w-3 h-3 opacity-70" aria-hidden="true" />
+            </button>
+
+            {showSourcesMenu && (
+              <div className="absolute right-0 mt-1.5 w-72 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg shadow-lg p-3.5 z-40 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between border-b border-[#E5E5E2] dark:border-[#242422] pb-2">
+                  <span className="font-medium text-[11px] uppercase tracking-wide text-[#6B6A66] dark:text-[#969590]">
+                    Catalogs &amp; Previews
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSourcesMenu(false)}
+                    className="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                {canRescanNow && (
+                  <label className="w-full px-2.5 py-1.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] rounded hover:border-[#D95D24] flex items-center justify-between cursor-pointer">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Plus className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
+                      <span>Add .lrcat &amp; Re-scan</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]">
+                      {result.catalogs.length} loaded
+                    </span>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".lrcat,.db,.sqlite"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const list = Array.from(e.target.files ?? []);
+                        if (list.length > 0) {
+                          setShowSourcesMenu(false);
+                          onAddCatalogsAndRescan(list);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
+
+                <label
+                  title="Select JPG, TIFF, or DNG files from a roll folder to preview thumbnails without uploading .lrdata"
+                  className="w-full px-2.5 py-1.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] rounded hover:border-[#D95D24] flex items-center justify-between cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <ImageIcon className="w-3 h-3 text-[#D95D24]" aria-hidden="true" />
+                    <span>{loadingPreviews ? 'Loading Previews...' : 'Preview Roll Scans'}</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]">
+                    {loadedPreviewCount > 0 ? `${loadedPreviewCount} loaded` : 'JPG / TIF'}
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".jpg,.jpeg,.tif,.tiff,.dng,.png,.webp"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const list = Array.from(e.target.files ?? []);
+                      if (list.length > 0) {
+                        setShowSourcesMenu(false);
+                        onLoadScanFiles(list);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+
+                {supportsDirPicker && (
+                  <button
+                    type="button"
+                    disabled={loadingPreviews}
+                    onClick={() => {
+                      setShowSourcesMenu(false);
+                      onLinkLrdataOnDemand();
+                    }}
+                    className="w-full px-2.5 py-1.5 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-[#FBFBF9] dark:bg-[#121210] rounded hover:border-[#D95D24] disabled:opacity-40 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Link .lrdata Folder</span>
+                    <span className="font-mono text-[10px] text-[#6B6A66] dark:text-[#969590]">
+                      On demand
+                    </span>
+                  </button>
+                )}
+
+                <div className="pt-1 border-t border-[#E5E5E2] dark:border-[#242422] flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSourcesMenu(false);
+                      exportCsv(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D95D24] hover:underline cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" aria-hidden="true" />
+                    <span>Download CSV Gaps</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSourcesMenu(false);
+                      onOpenSetup();
+                    }}
+                    className="text-[11px] text-[#6B6A66] hover:text-[#181816] dark:hover:text-white cursor-pointer"
+                  >
+                    Open Setup
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {canRescanNow && (
+            <button
+              type="button"
+              disabled={runningAudit}
+              onClick={onRescanNow}
+              title="Re-scan Offline DB against all loaded catalogs"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] rounded hover:border-[#181816] dark:hover:border-[#6B6A66] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${runningAudit ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{runningAudit ? 'Scanning...' : 'Re-scan'}</span>
             </button>
           )}
 
@@ -638,76 +767,201 @@ export function SqliteAuditWorkspace({
         </div>
       )}
 
-      {/* Row 2: Drive, Date Imported, Unexported Flag & Group-By-Similar-Folder Controls */}
+      {/* Row 2: Clean Filters Dropdown + Primary Toggles + Group By Similar Folder */}
       <div className="py-2.5 border-b border-[#E5E5E2] dark:border-[#242422] flex flex-wrap items-center justify-between gap-3 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Drive Filter */}
-          <label className="inline-flex items-center gap-1.5 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded px-2 py-1">
-            <HardDrive className="w-3 h-3 text-[#6B6A66] dark:text-[#8E8D89]" aria-hidden="true" />
-            <select
-              value={selectedDrive}
-              onChange={(e) => {
-                setSelectedDrive(e.target.value);
-                setFocusedBundleKey(null);
-                setVisibleLimit(120);
-              }}
-              aria-label="Filter by drive name"
-              className="bg-transparent font-mono text-[11px] focus:outline-none cursor-pointer"
-            >
-              <option value="all">All Drives ({result.files.length})</option>
-              {result.drives.map((d) => (
-                <option key={d.driveName} value={d.driveName}>
-                  {d.driveName} ({d.total})
-                </option>
-              ))}
-            </select>
-          </label>
+          {/* Secondary Filters Dropdown */}
+          <div className="relative" ref={filterMenuRef}>
+            {(() => {
+              const secondaryCount =
+                (selectedDrive !== 'all' ? 1 : 0) +
+                (datePreset !== 'any' ? 1 : 0) +
+                (flagFilter !== 'exclude_rejected' ? 1 : 0) +
+                (!skipJpgDuplicates ? 1 : 0);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFilterMenu((prev) => !prev);
+                    setShowSourcesMenu(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    showFilterMenu || secondaryCount > 0
+                      ? 'border-[#D95D24] text-[#D95D24] bg-white dark:bg-[#1A1A18]'
+                      : 'border-[#D8D8D4] dark:border-[#2C2C29] bg-white dark:bg-[#161614] text-[#575653] dark:text-[#C7C6C2] hover:border-[#181816] dark:hover:border-[#6B6A66]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
+                  <span>Filters</span>
+                  {secondaryCount > 0 && (
+                    <span className="px-1 rounded bg-[#D95D24] text-white font-mono text-[10px]">
+                      {secondaryCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
-          {/* Date Imported Filter */}
-          <label className="inline-flex items-center gap-1.5 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded px-2 py-1">
-            <Calendar className="w-3 h-3 text-[#6B6A66] dark:text-[#8E8D89]" aria-hidden="true" />
-            <select
-              value={datePreset}
-              onChange={(e) => {
-                setDatePreset(e.target.value as DatePreset);
-                setFocusedBundleKey(null);
-                setVisibleLimit(120);
-              }}
-              aria-label="Filter by date imported"
-              className="bg-transparent font-mono text-[11px] focus:outline-none cursor-pointer"
-            >
-              <option value="any">Date Imported: Any</option>
-              <option value="has_date">Has Import Date</option>
-              <option value="no_date">No Import Date</option>
-              <option value="30d">Imported Last 30 Days</option>
-              <option value="90d">Imported Last 90 Days</option>
-              <option value="2026">Imported in 2026</option>
-              <option value="2025">Imported in 2025</option>
-              <option value="custom">Custom Date Range</option>
-            </select>
-          </label>
+            {showFilterMenu && (
+              <div className="absolute left-0 mt-1.5 w-80 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg shadow-lg p-3.5 z-40 space-y-3 text-xs">
+                <div className="flex items-center justify-between border-b border-[#E5E5E2] dark:border-[#242422] pb-2">
+                  <span className="font-medium text-[11px] uppercase tracking-wide text-[#6B6A66] dark:text-[#969590]">
+                    Drive, Date &amp; Flag Filters
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetAllFilters();
+                      setShowFilterMenu(false);
+                    }}
+                    className="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer"
+                  >
+                    Reset All
+                  </button>
+                </div>
 
-          {datePreset === 'custom' && (
-            <div className="inline-flex items-center gap-1.5">
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                aria-label="Imported from date"
-                className="px-2 py-1 font-mono text-[11px] bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded"
-              />
-              <span className="text-[#6B6A66]">to</span>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                aria-label="Imported to date"
-                className="px-2 py-1 font-mono text-[11px] bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded"
-              />
-            </div>
-          )}
+                {/* Drive Filter */}
+                <label className="block space-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-[#6B6A66] dark:text-[#969590]">
+                    <HardDrive className="w-3 h-3" aria-hidden="true" />
+                    <span>Drive</span>
+                  </span>
+                  <select
+                    value={selectedDrive}
+                    onChange={(e) => {
+                      setSelectedDrive(e.target.value);
+                      setFocusedBundleKey(null);
+                      setVisibleLimit(120);
+                    }}
+                    aria-label="Filter by drive name"
+                    className="w-full px-2 py-1.5 font-mono text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24] cursor-pointer"
+                  >
+                    <option value="all">All Drives ({result.files.length})</option>
+                    {result.drives.map((d) => (
+                      <option key={d.driveName} value={d.driveName}>
+                        {d.driveName} ({d.total})
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-          {/* Unexported Flag Toggle */}
+                {/* Date Imported Filter */}
+                <label className="block space-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-[#6B6A66] dark:text-[#969590]">
+                    <Calendar className="w-3 h-3" aria-hidden="true" />
+                    <span>Date Imported</span>
+                  </span>
+                  <select
+                    value={datePreset}
+                    onChange={(e) => {
+                      setDatePreset(e.target.value as DatePreset);
+                      setFocusedBundleKey(null);
+                      setVisibleLimit(120);
+                    }}
+                    aria-label="Filter by date imported"
+                    className="w-full px-2 py-1.5 font-mono text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24] cursor-pointer"
+                  >
+                    <option value="any">Any Date</option>
+                    <option value="has_date">Has Import Date</option>
+                    <option value="no_date">No Import Date</option>
+                    <option value="30d">Imported Last 30 Days</option>
+                    <option value="90d">Imported Last 90 Days</option>
+                    <option value="2026">Imported in 2026</option>
+                    <option value="2025">Imported in 2025</option>
+                    <option value="custom">Custom Date Range</option>
+                  </select>
+                </label>
+
+                {datePreset === 'custom' && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="date"
+                      value={dateFrom}
+                      onChange={(e) => setDateFrom(e.target.value)}
+                      aria-label="Imported from date"
+                      className="flex-1 px-2 py-1 font-mono text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded"
+                    />
+                    <span className="text-[#6B6A66] text-[11px]">to</span>
+                    <input
+                      type="date"
+                      value={dateTo}
+                      onChange={(e) => setDateTo(e.target.value)}
+                      aria-label="Imported to date"
+                      className="flex-1 px-2 py-1 font-mono text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded"
+                    />
+                  </div>
+                )}
+
+                {/* Lightroom Pick/Reject Flag Filter */}
+                <label className="block space-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-[#6B6A66] dark:text-[#969590]">
+                    <Flag className="w-3 h-3" aria-hidden="true" />
+                    <span>Lightroom Pick / Reject</span>
+                  </span>
+                  <select
+                    value={flagFilter}
+                    onChange={(e) => {
+                      setFlagFilter(e.target.value as FlagFilterMode);
+                      setFocusedBundleKey(null);
+                      setVisibleLimit(120);
+                    }}
+                    aria-label="Filter by Lightroom flag"
+                    className="w-full px-2 py-1.5 font-mono text-[11px] bg-[#FBFBF9] dark:bg-[#121210] border border-[#D8D8D4] dark:border-[#2C2C29] rounded focus:outline-none focus:border-[#D95D24] cursor-pointer"
+                  >
+                    <option value="exclude_rejected">Exclude Rejected (Bad)</option>
+                    <option value="unflagged">Unflagged Only</option>
+                    <option value="picked">Picked Only</option>
+                    <option value="rejected">Rejected Only</option>
+                    <option value="all">All Flags</option>
+                  </select>
+                </label>
+
+                <div className="pt-2 border-t border-[#E5E5E2] dark:border-[#242422] space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSkipJpgDuplicates((prev) => !prev);
+                      setFocusedBundleKey(null);
+                      setVisibleLimit(120);
+                    }}
+                    className="w-full flex items-center justify-between py-1 text-[11px] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers className="w-3 h-3 text-[#6B6A66]" aria-hidden="true" />
+                      <span>
+                        Skip JPG Duplicates
+                        {result.stats.jpgDupCount > 0 ? ` (${result.stats.jpgDupCount})` : ''}
+                      </span>
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] ${
+                        skipJpgDuplicates
+                          ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
+                          : 'bg-[#E5E5E2] dark:bg-[#2C2C29] text-[#6B6A66]'
+                      }`}
+                    >
+                      {skipJpgDuplicates ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  {checkedPaths.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearCheckedPaths();
+                        setShowFilterMenu(false);
+                      }}
+                      className="w-full text-left text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline pt-1 cursor-pointer"
+                    >
+                      Clear All Checked Marks ({checkedPaths.size})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Primary Toggles */}
           <button
             type="button"
             onClick={() => {
@@ -724,50 +978,6 @@ export function SqliteAuditWorkspace({
             <span>Unexported Flag</span>
           </button>
 
-          {/* Lightroom Pick/Reject Flag Filter */}
-          <label className="inline-flex items-center gap-1.5 bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] rounded px-2 py-1">
-            <Flag className="w-3 h-3 text-[#6B6A66] dark:text-[#8E8D89]" aria-hidden="true" />
-            <select
-              value={flagFilter}
-              onChange={(e) => {
-                setFlagFilter(e.target.value as FlagFilterMode);
-                setFocusedBundleKey(null);
-                setVisibleLimit(120);
-              }}
-              aria-label="Filter by Lightroom flag"
-              className="bg-transparent font-mono text-[11px] focus:outline-none cursor-pointer"
-            >
-              <option value="exclude_rejected">Exclude Rejected (Bad)</option>
-              <option value="unflagged">Unflagged Only</option>
-              <option value="picked">Picked Only</option>
-              <option value="rejected">Rejected Only</option>
-              <option value="all">All Flags</option>
-            </select>
-          </label>
-
-          {/* Skip JPG Duplicates of Exported TIFFs */}
-          <button
-            type="button"
-            onClick={() => {
-              setSkipJpgDuplicates((prev) => !prev);
-              setFocusedBundleKey(null);
-              setVisibleLimit(120);
-            }}
-            title="Hide JPG scan duplicates when matching TIFF/RAW masters were already exported"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              skipJpgDuplicates
-                ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] border-transparent'
-                : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#181816] dark:hover:border-[#6B6A66]'
-            }`}
-          >
-            <Layers className="w-3 h-3" aria-hidden="true" />
-            <span>
-              Skip JPG Dups
-              {result.stats.jpgDupCount > 0 ? ` (${result.stats.jpgDupCount})` : ''}
-            </span>
-          </button>
-
-          {/* Needs Photo Edit Filter Toggle */}
           <button
             type="button"
             onClick={() => {
@@ -789,7 +999,6 @@ export function SqliteAuditWorkspace({
             </span>
           </button>
 
-          {/* Hide Checked Toggle */}
           <button
             type="button"
             onClick={() => {
@@ -810,22 +1019,11 @@ export function SqliteAuditWorkspace({
               {checkedInAuditCount > 0 ? ` (${checkedInAuditCount})` : ''}
             </span>
           </button>
-
-          {checkedPaths.size > 0 && (
-            <button
-              type="button"
-              onClick={onClearCheckedPaths}
-              title="Clear all manually checked files and folders"
-              className="px-2 py-1 text-[11px] text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Clear Checked
-            </button>
-          )}
         </div>
 
-        {/* Group by Similar Folder Toggle */}
+        {/* Group by Similar Folder Toggle + Mobile Filter Bar */}
         <div className="flex items-center gap-2">
-          <div className="flex md:hidden items-center gap-1 text-[11px]">
+          <div className="flex md:hidden items-center gap-1 text-[11px] overflow-x-auto">
             {(['all', 'unexported', 'unimported', 'imported', 'exported'] as SqliteFilterMode[]).map((id) => {
               const isActive =
                 id === 'all'
@@ -961,40 +1159,41 @@ export function SqliteAuditWorkspace({
                 </span>
               </button>
 
-              {result.rolls.map((roll) => (
-                <button
-                  key={roll.rollName}
-                  type="button"
-                  onClick={() => {
-                    setSelectedRoll(roll.rollName);
-                    setFocusedBundleKey(null);
-                    setVisibleLimit(120);
-                  }}
-                  className={`w-full text-left px-2 py-2 transition-colors block rounded-sm cursor-pointer ${
-                    selectedRoll === roll.rollName
-                      ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24]'
-                      : 'hover:bg-white/60 dark:hover:bg-[#161614]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium truncate">{roll.rollName}</span>
-                    <span className="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0">
-                      {roll.total}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
-                    <span className="text-[#15803D] dark:text-[#4ADE80]">{roll.exported}e</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-[#B45309] dark:text-[#FBBF24]">{roll.imported}i</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={roll.unimported > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''}
-                    >
-                      {roll.unimported}u
-                    </span>
-                  </div>
-                </button>
-              ))}
+              {result.rolls.map((roll) => {
+                const remainingU = rollUnimportedMap.get(roll.rollName) ?? 0;
+                return (
+                  <button
+                    key={roll.rollName}
+                    type="button"
+                    onClick={() => {
+                      setSelectedRoll(roll.rollName);
+                      setFocusedBundleKey(null);
+                      setVisibleLimit(120);
+                    }}
+                    className={`w-full text-left px-2 py-2 transition-colors block rounded-sm cursor-pointer ${
+                      selectedRoll === roll.rollName
+                        ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24]'
+                        : 'hover:bg-white/60 dark:hover:bg-[#161614]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium truncate">{roll.rollName}</span>
+                      <span className="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0">
+                        {roll.total}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
+                      <span className="text-[#15803D] dark:text-[#4ADE80]">{roll.exported}e</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#B45309] dark:text-[#FBBF24]">{roll.imported}i</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={remainingU > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''}>
+                        {remainingU}u
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </aside>

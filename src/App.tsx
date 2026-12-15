@@ -780,11 +780,13 @@ TZ=${config.timezone}
         total: items.length,
         exported: items.filter((f) => f.lrStatus === 'exported').length,
         imported: items.filter((f) => f.lrStatus === 'imported').length,
-        unimported: items.filter((f) => f.lrStatus === 'unimported').length,
+        unimported: items.filter(
+          (f) => f.lrStatus === 'unimported' && !nasCheckedIds.has(f.id)
+        ).length,
         inZip: items.filter((f) => f.inZip).length,
       };
     });
-  }, []);
+  }, [nasCheckedIds]);
 
   const toggleSqliteFilter = (mode: SqliteFilterMode, forceMulti?: boolean) => {
     const isMulti = Boolean(forceMulti ?? multiSelectFilters);
@@ -819,16 +821,21 @@ TZ=${config.timezone}
   const aggregateStats = useMemo(() => {
     const exported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'exported').length;
     const imported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'imported').length;
-    const unimported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'unimported').length;
+    const unimported = PREVIEW_FRAMES.filter(
+      (f) => f.lrStatus === 'unimported' && !nasCheckedIds.has(f.id)
+    ).length;
+    const unexported = PREVIEW_FRAMES.filter(
+      (f) => f.lrStatus !== 'exported' && !nasCheckedIds.has(f.id)
+    ).length;
     return {
       total: PREVIEW_FRAMES.length,
       exported,
       imported,
       unimported,
-      unexported: imported + unimported,
+      unexported,
       inZip: PREVIEW_FRAMES.filter((f) => f.inZip).length,
     };
-  }, []);
+  }, [nasCheckedIds]);
 
   const filteredFrames = useMemo(() => {
     const activeStatuses = filterModes.filter((m) => m !== 'all');
@@ -1304,7 +1311,7 @@ TZ=${config.timezone}
             )}
           </div>
 
-          <nav className="hidden md:flex items-center gap-2 text-xs text-[#6B6A66] dark:text-[#969590]">
+          <nav className="hidden md:flex items-center gap-1.5 text-xs text-[#6B6A66] dark:text-[#969590] overflow-x-auto py-1">
             {(appMode === 'sqlite'
               ? ([
                   { id: 'all', label: 'All' },
@@ -1349,15 +1356,18 @@ TZ=${config.timezone}
                 </button>
               );
             })}
-            <label className="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] cursor-pointer pl-2 border-l border-[#E5E5E2] dark:border-[#2C2C29]">
-              <input
-                type="checkbox"
-                checked={multiSelectFilters}
-                onChange={(e) => setMultiSelectFilters(e.target.checked)}
-                className="accent-[#D95D24] rounded cursor-pointer"
-              />
-              <span className="whitespace-nowrap">Multi-Filter</span>
-            </label>
+            <button
+              type="button"
+              onClick={() => setMultiSelectFilters((prev) => !prev)}
+              title="Allow combining multiple status filters at the same time (or Shift+Click)"
+              className={`ml-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                multiSelectFilters
+                  ? 'border-[#D95D24] bg-[#D95D24]/10 text-[#D95D24]'
+                  : 'border-transparent text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white'
+              }`}
+            >
+              Multi
+            </button>
             {((appMode === 'sqlite' ? sqliteFilters : filterModes).some((x) => x !== 'all')) && (
               <button
                 type="button"
@@ -1368,7 +1378,7 @@ TZ=${config.timezone}
                     setFilterModes(['all']);
                   }
                 }}
-                className="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1"
+                className="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1 shrink-0"
               >
                 Reset
               </button>
@@ -1528,18 +1538,6 @@ TZ=${config.timezone}
                 );
               })}
             </div>
-
-            <button
-              type="button"
-              onClick={() => toggleNasFilter('unexported')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                filterModes.includes('unexported')
-                  ? 'bg-[#D95D24] text-white border-[#D95D24]'
-                  : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'
-              }`}
-            >
-              <span>Unexported ({aggregateStats.unexported})</span>
-            </button>
 
             <button
               type="button"
