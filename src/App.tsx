@@ -43,7 +43,7 @@ import webUiHtmlRaw from '../film-auditor/index.html?raw';
 import readmeRaw from '../film-auditor/README.md?raw';
 
 type LrStatus = 'exported' | 'imported' | 'unimported';
-type FilterMode = 'all' | 'unimported' | 'imported' | 'exported' | 'zip';
+type FilterMode = 'all' | 'unexported' | 'unimported' | 'imported' | 'exported' | 'zip';
 type SourceFileKey =
   | 'docker-compose.yml'
   | '.env'
@@ -417,7 +417,8 @@ export default function App() {
   const [progressText, setProgressText] = useState<string>('');
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [sqliteResult, setSqliteResult] = useState<SqliteAuditResult | null>(null);
-  const [sqliteFilter, setSqliteFilter] = useState<SqliteFilterMode>('all');
+  const [sqliteFilters, setSqliteFilters] = useState<SqliteFilterMode[]>(['all']);
+  const [multiSelectFilters, setMultiSelectFilters] = useState<boolean>(false);
   const [checkedPaths, setCheckedPaths] = useState<Set<string>>(() => {
     try {
       const raw = localStorage.getItem('film_auditor_checked_paths');
@@ -436,7 +437,7 @@ export default function App() {
   });
 
   // Gallery state (NAS Mode)
-  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [filterModes, setFilterModes] = useState<FilterMode[]>(['all']);
   const [selectedRoll, setSelectedRoll] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [nasHideChecked, setNasHideChecked] = useState<boolean>(false);
@@ -785,25 +786,65 @@ TZ=${config.timezone}
     });
   }, []);
 
+  const toggleSqliteFilter = (mode: SqliteFilterMode, forceMulti?: boolean) => {
+    const isMulti = Boolean(forceMulti ?? multiSelectFilters);
+    setSqliteFilters((prev) => {
+      if (mode === 'all') return ['all'];
+      if (isMulti) {
+        const clean = prev.filter((x) => x !== 'all');
+        const next = clean.includes(mode)
+          ? clean.filter((x) => x !== mode)
+          : [...clean, mode];
+        return next.length > 0 ? next : ['all'];
+      }
+      return prev.length === 1 && prev[0] === mode ? ['all'] : [mode];
+    });
+  };
+
+  const toggleNasFilter = (mode: FilterMode, forceMulti?: boolean) => {
+    const isMulti = Boolean(forceMulti ?? multiSelectFilters);
+    setFilterModes((prev) => {
+      if (mode === 'all') return ['all'];
+      if (isMulti) {
+        const clean = prev.filter((x) => x !== 'all');
+        const next = clean.includes(mode)
+          ? clean.filter((x) => x !== mode)
+          : [...clean, mode];
+        return next.length > 0 ? next : ['all'];
+      }
+      return prev.length === 1 && prev[0] === mode ? ['all'] : [mode];
+    });
+  };
+
   const aggregateStats = useMemo(() => {
+    const exported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'exported').length;
+    const imported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'imported').length;
+    const unimported = PREVIEW_FRAMES.filter((f) => f.lrStatus === 'unimported').length;
     return {
       total: PREVIEW_FRAMES.length,
-      exported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'exported').length,
-      imported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'imported').length,
-      unimported: PREVIEW_FRAMES.filter((f) => f.lrStatus === 'unimported').length,
+      exported,
+      imported,
+      unimported,
+      unexported: imported + unimported,
       inZip: PREVIEW_FRAMES.filter((f) => f.inZip).length,
     };
   }, []);
 
   const filteredFrames = useMemo(() => {
+    const activeStatuses = filterModes.filter((m) => m !== 'all');
+    const lrTokens = activeStatuses.filter((m) => m !== 'zip');
+    const requireZip = activeStatuses.includes('zip');
     return PREVIEW_FRAMES.filter((frame) => {
       if (nasHideChecked && nasCheckedIds.has(frame.id)) return false;
       if (nasNeedsEditOnly && !nasNeedsEditIds.has(frame.id)) return false;
       if (selectedRoll !== 'all' && frame.rollName !== selectedRoll) return false;
-      if (filterMode === 'unimported' && frame.lrStatus !== 'unimported') return false;
-      if (filterMode === 'imported' && frame.lrStatus !== 'imported') return false;
-      if (filterMode === 'exported' && frame.lrStatus !== 'exported') return false;
-      if (filterMode === 'zip' && !frame.inZip) return false;
+      if (lrTokens.length > 0) {
+        const matchesLr = lrTokens.some((m) =>
+          m === 'unexported' ? frame.lrStatus !== 'exported' : frame.lrStatus === m
+        );
+        if (!matchesLr) return false;
+      }
+      if (requireZip && !frame.inZip) return false;
       if (searchTerm.trim()) {
         const q = searchTerm.trim().toLowerCase();
         return (
@@ -819,7 +860,7 @@ TZ=${config.timezone}
     nasNeedsEditOnly,
     nasCheckedIds,
     nasNeedsEditIds,
-    filterMode,
+    filterModes,
     selectedRoll,
     searchTerm,
   ]);
@@ -1263,45 +1304,75 @@ TZ=${config.timezone}
             )}
           </div>
 
-          <nav className="hidden md:flex items-center gap-5 text-xs text-[#6B6A66] dark:text-[#969590]">
+          <nav className="hidden md:flex items-center gap-2 text-xs text-[#6B6A66] dark:text-[#969590]">
             {(appMode === 'sqlite'
               ? ([
                   { id: 'all', label: 'All' },
+                  { id: 'unexported', label: 'Unexported' },
                   { id: 'unimported', label: 'Unimported' },
                   { id: 'imported', label: 'Imported' },
                   { id: 'exported', label: 'Exported' },
                 ] as { id: SqliteFilterMode; label: string }[])
               : ([
                   { id: 'all', label: 'All' },
+                  { id: 'unexported', label: 'Unexported' },
                   { id: 'unimported', label: 'Unimported' },
                   { id: 'imported', label: 'Imported' },
                   { id: 'exported', label: 'Exported' },
                   { id: 'zip', label: 'Inside Zip' },
                 ] as { id: FilterMode; label: string }[])
             ).map((tab) => {
+              const currentList = appMode === 'sqlite' ? sqliteFilters : filterModes;
               const isActive =
-                appMode === 'sqlite' ? sqliteFilter === tab.id : filterMode === tab.id;
+                tab.id === 'all'
+                  ? currentList.length === 0 || currentList.includes('all')
+                  : currentList.includes(tab.id as never);
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    const forceMulti = multiSelectFilters || e.shiftKey || e.metaKey || e.ctrlKey;
                     if (appMode === 'sqlite') {
-                      setSqliteFilter(tab.id as SqliteFilterMode);
+                      toggleSqliteFilter(tab.id as SqliteFilterMode, forceMulti);
                     } else {
-                      setFilterMode(tab.id as FilterMode);
+                      toggleNasFilter(tab.id as FilterMode, forceMulti);
                     }
                   }}
-                  className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 rounded whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     isActive
-                      ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]'
-                      : 'hover:text-[#181816] dark:hover:text-white'
+                      ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium'
+                      : 'hover:text-[#181816] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5'
                   }`}
                 >
                   {tab.label}
                 </button>
               );
             })}
+            <label className="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] cursor-pointer pl-2 border-l border-[#E5E5E2] dark:border-[#2C2C29]">
+              <input
+                type="checkbox"
+                checked={multiSelectFilters}
+                onChange={(e) => setMultiSelectFilters(e.target.checked)}
+                className="accent-[#D95D24] rounded cursor-pointer"
+              />
+              <span className="whitespace-nowrap">Multi-Filter</span>
+            </label>
+            {((appMode === 'sqlite' ? sqliteFilters : filterModes).some((x) => x !== 'all')) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (appMode === 'sqlite') {
+                    setSqliteFilters(['all']);
+                  } else {
+                    setFilterModes(['all']);
+                  }
+                }}
+                className="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1"
+              >
+                Reset
+              </button>
+            )}
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -1362,8 +1433,9 @@ TZ=${config.timezone}
       {appMode === 'sqlite' ? (
         <SqliteAuditWorkspace
           result={sqliteResult}
-          filterMode={sqliteFilter}
-          setFilterMode={setSqliteFilter}
+          filterModes={sqliteFilters}
+          onToggleFilterMode={toggleSqliteFilter}
+          onResetStatusFilters={() => setSqliteFilters(['all'])}
           onOpenSetup={openSetup}
           canRescanNow={Boolean(offlineFiles.length > 0 && lrcatFiles.length > 0)}
           runningAudit={runningAudit}
@@ -1394,6 +1466,18 @@ TZ=${config.timezone}
             <span aria-hidden="true">·</span>
             <span>{aggregateStats.total} frames</span>
             <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={(e) => toggleNasFilter('unexported', multiSelectFilters || e.shiftKey || e.metaKey || e.ctrlKey)}
+              className={`cursor-pointer ${
+                filterModes.includes('unexported')
+                  ? 'text-[#D95D24] font-semibold underline'
+                  : 'text-[#D95D24] hover:underline'
+              }`}
+            >
+              {aggregateStats.unexported} unexported
+            </button>
+            <span aria-hidden="true">·</span>
             <span className="text-[#15803D] dark:text-[#4ADE80]">
               {aggregateStats.exported} exported
             </span>
@@ -1423,21 +1507,39 @@ TZ=${config.timezone}
 
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <div className="flex md:hidden items-center gap-1 overflow-x-auto text-[11px]">
-              {(['all', 'unimported', 'imported', 'exported', 'zip'] as FilterMode[]).map((id) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setFilterMode(id)}
-                  className={`px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer ${
-                    filterMode === id
-                      ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
-                      : 'text-[#6B6A66] dark:text-[#969590]'
-                  }`}
-                >
-                  {id === 'zip' ? 'Zip' : id.charAt(0).toUpperCase() + id.slice(1)}
-                </button>
-              ))}
+              {(['all', 'unexported', 'unimported', 'imported', 'exported', 'zip'] as FilterMode[]).map((id) => {
+                const isActive =
+                  id === 'all'
+                    ? filterModes.length === 0 || filterModes.includes('all')
+                    : filterModes.includes(id);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => toggleNasFilter(id)}
+                    className={`px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                      isActive
+                        ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
+                        : 'text-[#6B6A66] dark:text-[#969590]'
+                    }`}
+                  >
+                    {id === 'zip' ? 'Zip' : id.charAt(0).toUpperCase() + id.slice(1)}
+                  </button>
+                );
+              })}
             </div>
+
+            <button
+              type="button"
+              onClick={() => toggleNasFilter('unexported')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                filterModes.includes('unexported')
+                  ? 'bg-[#D95D24] text-white border-[#D95D24]'
+                  : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'
+              }`}
+            >
+              <span>Unexported ({aggregateStats.unexported})</span>
+            </button>
 
             <button
               type="button"
@@ -1580,7 +1682,7 @@ TZ=${config.timezone}
                 <button
                   type="button"
                   onClick={() => {
-                    setFilterMode('all');
+                    setFilterModes(['all']);
                     setSelectedRoll('all');
                     setNasHideChecked(false);
                     setNasNeedsEditOnly(false);

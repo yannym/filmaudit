@@ -28,7 +28,7 @@ import type {
 } from '../sqlite/types';
 import { formatBytes } from './SqliteSetupSlides';
 
-export type SqliteFilterMode = 'all' | 'unimported' | 'imported' | 'exported';
+export type SqliteFilterMode = 'all' | 'unexported' | 'unimported' | 'imported' | 'exported';
 type FlagFilterMode = 'exclude_rejected' | 'unflagged' | 'picked' | 'rejected' | 'all';
 type DatePreset = 'any' | 'has_date' | 'no_date' | '30d' | '90d' | '2026' | '2025' | 'custom';
 
@@ -55,8 +55,9 @@ interface FolderBundle {
 
 interface SqliteAuditWorkspaceProps {
   result: SqliteAuditResult | null;
-  filterMode: SqliteFilterMode;
-  setFilterMode: (m: SqliteFilterMode) => void;
+  filterModes: SqliteFilterMode[];
+  onToggleFilterMode: (mode: SqliteFilterMode, forceMulti?: boolean) => void;
+  onResetStatusFilters: () => void;
   onOpenSetup: () => void;
   canRescanNow: boolean;
   runningAudit: boolean;
@@ -145,8 +146,9 @@ function verdictInfo(verdict: FolderBundle['verdict']): { label: string; cls: st
 
 export function SqliteAuditWorkspace({
   result,
-  filterMode,
-  setFilterMode,
+  filterModes,
+  onToggleFilterMode,
+  onResetStatusFilters,
   onOpenSetup,
   canRescanNow,
   runningAudit,
@@ -219,7 +221,13 @@ export function SqliteAuditWorkspace({
 
       if (selectedRoll !== 'all' && f.rollName !== selectedRoll) return false;
       if (selectedDrive !== 'all' && f.driveName !== selectedDrive) return false;
-      if (filterMode !== 'all' && f.lrStatus !== filterMode) return false;
+      const activeStatuses = filterModes.filter((m) => m !== 'all');
+      if (activeStatuses.length > 0) {
+        const matchesStatus = activeStatuses.some((m) =>
+          m === 'unexported' ? f.lrStatus !== 'exported' : f.lrStatus === m
+        );
+        if (!matchesStatus) return false;
+      }
       if (unexportedOnly && (f.lrStatus === 'exported' || checkedPaths.has(f.normalizedPath))) {
         return false;
       }
@@ -251,7 +259,7 @@ export function SqliteAuditWorkspace({
     flagFilter,
     selectedRoll,
     selectedDrive,
-    filterMode,
+    filterModes,
     unexportedOnly,
     datePreset,
     computedDateRange,
@@ -328,7 +336,7 @@ export function SqliteAuditWorkspace({
   );
 
   function resetAllFilters() {
-    setFilterMode('all');
+    onResetStatusFilters();
     setSelectedRoll('all');
     setSelectedDrive('all');
     setUnexportedOnly(false);
@@ -818,20 +826,26 @@ export function SqliteAuditWorkspace({
         {/* Group by Similar Folder Toggle */}
         <div className="flex items-center gap-2">
           <div className="flex md:hidden items-center gap-1 text-[11px]">
-            {(['all', 'unimported', 'imported', 'exported'] as SqliteFilterMode[]).map((id) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setFilterMode(id)}
-                className={`px-2 py-1 rounded whitespace-nowrap cursor-pointer ${
-                  filterMode === id
-                    ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
-                    : 'text-[#6B6A66] dark:text-[#969590]'
-                }`}
-              >
-                {id.charAt(0).toUpperCase() + id.slice(1)}
-              </button>
-            ))}
+            {(['all', 'unexported', 'unimported', 'imported', 'exported'] as SqliteFilterMode[]).map((id) => {
+              const isActive =
+                id === 'all'
+                  ? filterModes.length === 0 || filterModes.includes('all')
+                  : filterModes.includes(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onToggleFilterMode(id)}
+                  className={`px-2 py-1 rounded whitespace-nowrap cursor-pointer ${
+                    isActive
+                      ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]'
+                      : 'text-[#6B6A66] dark:text-[#969590]'
+                  }`}
+                >
+                  {id.charAt(0).toUpperCase() + id.slice(1)}
+                </button>
+              );
+            })}
           </div>
 
           <button

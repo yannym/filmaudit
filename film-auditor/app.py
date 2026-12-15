@@ -2072,16 +2072,27 @@ def update_file_flags(
 
 @app.post("/api/rolls/{roll_id}/flags")
 def update_roll_flags(
-    roll_id: int,
+    roll_id: str,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT rel_path FROM files WHERE roll_id = ?", (roll_id,)
-        ).fetchall()
-        if not rows:
+        raw_rel_paths = payload.get("rel_paths")
+        if isinstance(raw_rel_paths, list):
+            rel_paths = [str(p) for p in raw_rel_paths if p]
+        elif str(roll_id).strip().lower() in ("all", "0"):
+            rows = conn.execute("SELECT rel_path FROM files").fetchall()
+            rel_paths = [r["rel_path"] for r in rows]
+        else:
+            try:
+                r_id = int(roll_id)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid roll_id")
+            rows = conn.execute(
+                "SELECT rel_path FROM files WHERE roll_id = ?", (r_id,)
+            ).fetchall()
+            rel_paths = [r["rel_path"] for r in rows]
+        if not rel_paths:
             raise HTTPException(status_code=404, detail="Roll not found or empty")
-        rel_paths = [r["rel_path"] for r in rows]
         _upsert_flag_rows(
             conn,
             rel_paths,
@@ -2203,6 +2214,7 @@ def get_audit_summary(
         "exported": totals["exported"],
         "imported": totals["imported"],
         "unimported": totals["unimported"],
+        "unexported": (totals["imported"] or 0) + (totals["unimported"] or 0),
         "in_zip": totals["in_zip"],
         "checked_count": totals["checked_count"],
         "needs_edit_count": totals["needs_edit_count"],
@@ -2232,25 +2244,41 @@ def list_rolls(
     having_clauses: list[str] = ["COUNT(f.id) > 0"]
 
     if q.strip():
-        where_clauses.append("(r.roll_name LIKE ? OR f.filename LIKE ?)")
+        where_clauses.append("(r.roll_name LIKE ? OR f.filename LIKE ? OR f.rel_path LIKE ?)")
         like = f"%{q.strip()}%"
-        params.extend([like, like])
+        params.extend([like, like, like])
 
-    if status == "unimported":
-        having_clauses.append("unimported_count > 0")
-    elif status == "imported":
-        having_clauses.append("imported_count > 0")
-    elif status == "exported":
-        having_clauses.append("exported_count > 0")
-    elif status == "zip":
-        having_clauses.append("zip_count > 0")
-    elif status == "needs_edit":
-        having_clauses.append("needs_edit_count > 0")
-    elif status == "checked":
-        having_clauses.append("checked_count > 0")
+    match_conditions: list[str] = []
+    status_tokens = [s.strip().lower() for s in status.split(",") if s.strip()]
+    if "all" not in status_tokens and status_tokens:
+        lr_conditions: list[str] = []
+        flag_conditions: list[str] = []
+        for st in status_tokens:
+            if st == "unexported":
+                lr_conditions.append("f.lr_status != 'exported'")
+            elif st == "unimported":
+                lr_conditions.append("f.lr_status = 'unimported'")
+            elif st == "imported":
+                lr_conditions.append("f.lr_status = 'imported'")
+            elif st == "exported":
+                lr_conditions.append("f.lr_status = 'exported'")
+            elif st == "zip":
+                flag_conditions.append("f.in_zip = 1")
+            elif st == "needs_edit":
+                flag_conditions.append("COALESCE(ff.needs_edit, 0) = 1")
+            elif st == "checked":
+                flag_conditions.append("COALESCE(ff.user_checked, 0) = 1")
+        if lr_conditions:
+            match_conditions.append(f"({' OR '.join(lr_conditions)})")
+        match_conditions.extend(flag_conditions)
 
     if hide_checked:
+        match_conditions.append("COALESCE(ff.user_checked, 0) = 0")
         having_clauses.append("visible_files_count > 0")
+
+    matched_expr = " AND ".join(match_conditions) if match_conditions else "1=1"
+    if match_conditions:
+        having_clauses.append("matched_status_count > 0")
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
     having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
@@ -2265,12 +2293,14 @@ def list_rolls(
                 COALESCE(SUM(CASE WHEN f.lr_status = 'exported' THEN 1 ELSE 0 END), 0) AS exported_count,
                 COALESCE(SUM(CASE WHEN f.lr_status = 'imported' THEN 1 ELSE 0 END), 0) AS imported_count,
                 COALESCE(SUM(CASE WHEN f.lr_status = 'unimported' THEN 1 ELSE 0 END), 0) AS unimported_count,
+                COALESCE(SUM(CASE WHEN f.lr_status != 'exported' THEN 1 ELSE 0 END), 0) AS unexported_count,
                 COALESCE(SUM(CASE WHEN f.in_zip = 1 THEN 1 ELSE 0 END), 0) AS zip_count,
                 r.cover_thumb,
                 r.updated_at,
                 COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 1 THEN 1 ELSE 0 END), 0) AS checked_count,
                 COALESCE(SUM(CASE WHEN COALESCE(ff.needs_edit, 0) = 1 THEN 1 ELSE 0 END), 0) AS needs_edit_count,
-                COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 0 THEN 1 ELSE 0 END), 0) AS visible_files_count
+                COALESCE(SUM(CASE WHEN COALESCE(ff.user_checked, 0) = 0 THEN 1 ELSE 0 END), 0) AS visible_files_count,
+                COALESCE(SUM(CASE WHEN {matched_expr} THEN 1 ELSE 0 END), 0) AS matched_status_count
             FROM rolls r
             JOIN files f ON f.roll_id = r.id
             LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
@@ -2286,7 +2316,7 @@ def list_rolls(
 
 @app.get("/api/rolls/{roll_id}/files")
 def list_roll_files(
-    roll_id: int,
+    roll_id: str,
     status: str = Query("all"),
     q: str = Query(""),
     hide_checked: bool = Query(False),
@@ -2295,26 +2325,53 @@ def list_roll_files(
     ext_filter: str = Query("all"),
 ) -> list[dict[str, Any]]:
     f_clauses, f_params = _build_file_filter_clauses(flag_filter, skip_jpg_dups, ext_filter)
-    clauses = ["f.roll_id = ?", *f_clauses]
-    params: list[Any] = [roll_id, *f_params]
+    clauses: list[str] = [*f_clauses]
+    params: list[Any] = [*f_params]
 
-    if status in ("exported", "imported", "unimported"):
-        clauses.append("f.lr_status = ?")
-        params.append(status)
-    elif status == "zip":
-        clauses.append("f.in_zip = 1")
-    elif status == "needs_edit":
-        clauses.append("COALESCE(ff.needs_edit, 0) = 1")
-    elif status == "checked":
-        clauses.append("COALESCE(ff.user_checked, 0) = 1")
+    is_all_rolls = str(roll_id).strip().lower() in ("all", "0")
+    if not is_all_rolls:
+        try:
+            r_id = int(roll_id)
+            clauses.append("f.roll_id = ?")
+            params.append(r_id)
+        except ValueError:
+            pass
+
+    status_tokens = [s.strip().lower() for s in status.split(",") if s.strip()]
+    if "all" not in status_tokens and status_tokens:
+        lr_conditions: list[str] = []
+        flag_conditions: list[str] = []
+        for st in status_tokens:
+            if st == "unexported":
+                lr_conditions.append("f.lr_status != 'exported'")
+            elif st == "unimported":
+                lr_conditions.append("f.lr_status = 'unimported'")
+            elif st == "imported":
+                lr_conditions.append("f.lr_status = 'imported'")
+            elif st == "exported":
+                lr_conditions.append("f.lr_status = 'exported'")
+            elif st == "zip":
+                flag_conditions.append("f.in_zip = 1")
+            elif st == "needs_edit":
+                flag_conditions.append("COALESCE(ff.needs_edit, 0) = 1")
+            elif st == "checked":
+                flag_conditions.append("COALESCE(ff.user_checked, 0) = 1")
+
+        if lr_conditions:
+            clauses.append(f"({' OR '.join(lr_conditions)})")
+        for fc in flag_conditions:
+            clauses.append(fc)
 
     if hide_checked:
         clauses.append("COALESCE(ff.user_checked, 0) = 0")
 
     if q.strip():
-        clauses.append("(f.filename LIKE ? OR f.rel_path LIKE ?)")
+        clauses.append("(f.filename LIKE ? OR f.rel_path LIKE ? OR f.roll_name LIKE ?)")
         like = f"%{q.strip()}%"
-        params.extend([like, like])
+        params.extend([like, like, like])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    order_sql = "ORDER BY f.roll_name DESC, f.filename ASC" if is_all_rolls else "ORDER BY f.filename ASC"
 
     with get_db() as conn:
         rows = conn.execute(
@@ -2329,8 +2386,8 @@ def list_roll_files(
                 COALESCE(ff.needs_edit, 0) AS needs_edit
             FROM files f
             LEFT JOIN file_flags ff ON ff.rel_path = f.rel_path
-            WHERE {' AND '.join(clauses)}
-            ORDER BY f.filename ASC
+            {where_sql}
+            {order_sql}
             """,
             params,
         ).fetchall()

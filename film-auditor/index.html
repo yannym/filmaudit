@@ -33,13 +33,32 @@
         Film Auditor
       </a>
 
-      <nav class="hidden md:flex items-center gap-4 text-xs text-[#6B6A66] dark:text-[#969590]">
+      <nav class="hidden md:flex items-center gap-2 text-xs">
         <template x-for="tab in filterTabs" :key="tab.id">
-          <button @click="setFilter(tab.id)"
-                  :class="statusFilter === tab.id ? 'text-[#181816] dark:text-white font-medium underline underline-offset-4 decoration-[#D95D24]' : 'hover:text-[#181816] dark:hover:text-white'"
-                  class="whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-                  x-text="tab.label"></button>
+          <button @click="toggleStatus(tab.id, $event)"
+                  :class="isStatusActive(tab.id)
+                    ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium shadow-xs'
+                    : 'text-[#6B6A66] dark:text-[#969590] hover:text-[#181816] dark:hover:text-white bg-transparent hover:bg-black/5 dark:hover:bg-white/5'"
+                  class="px-2.5 py-1 rounded transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5"
+                  :title="tab.id === 'all' ? 'Show all frames' : 'Click to filter. Toggle multiple with Multi-Filter'">
+            <span x-text="tab.label"></span>
+            <span x-show="tab.id === 'unexported' && summary.unexported" class="font-mono text-[10px] opacity-80" x-text="summary.unexported"></span>
+            <span x-show="tab.id === 'unimported' && summary.unimported" class="font-mono text-[10px] opacity-80" x-text="summary.unimported"></span>
+            <span x-show="tab.id === 'imported' && summary.imported" class="font-mono text-[10px] opacity-80" x-text="summary.imported"></span>
+            <span x-show="tab.id === 'exported' && summary.exported" class="font-mono text-[10px] opacity-80" x-text="summary.exported"></span>
+            <span x-show="tab.id === 'needs_edit' && summary.needs_edit_count" class="font-mono text-[10px] opacity-80" x-text="summary.needs_edit_count"></span>
+          </button>
         </template>
+
+        <!-- Multi-Filter Mode Toggle -->
+        <label class="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] cursor-pointer pl-2 border-l border-[#E5E5E2] dark:border-[#2C2C29]">
+          <input type="checkbox" x-model="multiSelectFilters" class="accent-[#D95D24] rounded cursor-pointer" />
+          <span class="whitespace-nowrap">Multi-Filter</span>
+        </label>
+        <button x-show="!isStatusActive('all')" @click="clearAllStatusFilters()"
+                class="text-[11px] text-[#B91C1C] dark:text-[#F87171] hover:underline cursor-pointer ml-1">
+          Reset
+        </button>
       </nav>
 
       <div class="flex items-center gap-2 shrink-0">
@@ -75,6 +94,11 @@
         <span>·</span>
         <span x-text="summary.total_files + ' frames'"></span>
         <span>·</span>
+        <button @click="toggleStatus('unexported', $event)"
+                :class="isStatusActive('unexported') ? 'text-[#D95D24] font-semibold underline' : 'text-[#D95D24] hover:underline'"
+                class="cursor-pointer"
+                x-text="((summary.unexported || 0)) + ' unexported'"></button>
+        <span>·</span>
         <span class="text-[#15803D] dark:text-[#4ADE80]" x-text="summary.exported + ' exported'"></span>
         <span>·</span>
         <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="summary.imported + ' imported'"></span>
@@ -109,6 +133,18 @@
           <span x-text="uploadingCatalog ? ('Uploading ' + uploadPct + '%') : ('Upload .lrcat' + (catalogCount() ? ' (' + catalogCount() + ')' : ''))"></span>
           <input type="file" accept=".lrcat" multiple class="sr-only" @change="uploadCatalog($event)" />
         </label>
+
+        <button @click="toggleUnexportedOnly()"
+                :class="isStatusActive('unexported') ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] hover:border-[#D95D24]'"
+                class="px-2.5 py-1 text-[11px] font-medium border rounded hover:border-[#181816] dark:hover:border-[#6B6A66] whitespace-nowrap shrink-0 cursor-pointer"
+                title="Toggle Unexported files filter (both unimported scans and scans imported with 0 exports)">
+          <span x-text="'Unexported' + (summary.unexported ? ' (' + summary.unexported + ')' : '')"></span>
+        </button>
+
+        <div x-show="selectedStatuses.filter(s => s !== 'all').length > 1" class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#FFF7ED] dark:bg-[#2A170B] border border-[#D95D24]/30 text-[11px] text-[#9A3412] dark:text-[#FDBA74]">
+          <span x-text="selectedStatuses.filter(s => s !== 'all').length + ' filters active'"></span>
+          <button @click="clearAllStatusFilters()" class="hover:underline font-semibold cursor-pointer">×</button>
+        </div>
 
         <select x-model="flagFilter" @change="applyWorkspaceFilters()" aria-label="Lightroom pick/reject filter"
                 class="px-2 py-1 text-[11px] bg-white dark:bg-[#161614] border border-[#D8D8D4] dark:border-[#2C2C29] text-[#575653] dark:text-[#C7C6C2] rounded focus:outline-none focus:border-[#D95D24]">
@@ -213,24 +249,60 @@
     <!-- Mobile Filter Bar -->
     <div class="flex md:hidden items-center gap-1.5 overflow-x-auto py-2.5 border-b border-[#E5E5E2] dark:border-[#242422] text-[11px]">
       <template x-for="tab in filterTabs" :key="tab.id">
-        <button @click="setFilter(tab.id)"
-                :class="statusFilter === tab.id ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C]' : 'text-[#6B6A66] dark:text-[#969590]'"
-                class="px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer"
-                x-text="tab.label"></button>
+        <button @click="toggleStatus(tab.id, $event)"
+                :class="isStatusActive(tab.id) ? 'bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] font-medium' : 'text-[#6B6A66] dark:text-[#969590] hover:bg-black/5 dark:hover:bg-white/5'"
+                class="px-2 py-1 rounded whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1">
+          <span x-text="tab.label"></span>
+          <span x-show="tab.id === 'unexported' && summary.unexported" class="font-mono text-[9px] opacity-80" x-text="summary.unexported"></span>
+          <span x-show="tab.id === 'unimported' && summary.unimported" class="font-mono text-[9px] opacity-80" x-text="summary.unimported"></span>
+          <span x-show="tab.id === 'imported' && summary.imported" class="font-mono text-[9px] opacity-80" x-text="summary.imported"></span>
+          <span x-show="tab.id === 'exported' && summary.exported" class="font-mono text-[9px] opacity-80" x-text="summary.exported"></span>
+        </button>
       </template>
+      <label class="inline-flex items-center gap-1 pl-2 border-l border-[#E5E5E2] dark:border-[#2C2C29] cursor-pointer whitespace-nowrap shrink-0 text-[#6B6A66] dark:text-[#969590]">
+        <input type="checkbox" x-model="multiSelectFilters" class="accent-[#D95D24] rounded cursor-pointer" />
+        <span>Multi</span>
+      </label>
+      <button x-show="!isStatusActive('all')" @click="clearAllStatusFilters()"
+              class="text-[10px] text-[#B91C1C] dark:text-[#F87171] underline cursor-pointer shrink-0">
+        Reset
+      </button>
     </div>
 
     <!-- Photo-First Contact Sheet Workspace -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-4">
       <aside class="lg:col-span-3 xl:col-span-2 lg:border-r border-[#E5E5E2] dark:border-[#242422] lg:pr-4">
-        <div class="text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] mb-2">Rolls</div>
+        <div class="text-[11px] font-medium text-[#6B6A66] dark:text-[#969590] mb-2 flex items-center justify-between">
+          <span>Rolls</span>
+          <span class="font-mono text-[10px]" x-text="(rolls.length) + ' rolls'"></span>
+        </div>
         <div class="divide-y divide-[#E5E5E2] dark:divide-[#242422]">
+          <!-- Permanent All Rolls option -->
+          <button @click="selectAllRolls()"
+                  :class="isAllRollsSelected() ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24] font-semibold border-l-2 border-[#D95D24]' : 'hover:bg-white/60 dark:hover:bg-[#161614]'"
+                  class="w-full text-left px-2.5 py-2 transition-colors block rounded-sm cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold truncate flex items-center gap-1.5">
+                <svg class="w-3.5 h-3.5 text-[#D95D24] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                <span>All Rolls</span>
+              </span>
+              <span class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0" x-text="summary.total_files || 0"></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
+              <span class="text-[#D95D24]" x-text="(summary.unexported || 0) + ' unexp'"></span>
+              <span>·</span>
+              <span class="text-[#15803D] dark:text-[#4ADE80]" x-text="(summary.exported || 0) + 'e'"></span>
+              <span>·</span>
+              <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="(summary.imported || 0) + 'i'"></span>
+            </div>
+          </button>
+
           <template x-for="roll in rolls" :key="roll.id">
             <button @click="selectRoll(roll)"
-                    :class="activeRoll && activeRoll.id === roll.id ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24]' : 'hover:bg-white/60 dark:hover:bg-[#161614]'"
+                    :class="!isAllRollsSelected() && activeRoll && activeRoll.id === roll.id ? 'bg-white dark:bg-[#1A1A18] text-[#D95D24] font-medium border-l-2 border-[#D95D24]' : 'hover:bg-white/60 dark:hover:bg-[#161614]'"
                     class="w-full text-left px-2.5 py-2 transition-colors block rounded-sm cursor-pointer">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-medium truncate" x-text="roll.roll_name"></span>
+                <span class="text-xs truncate" :class="!isAllRollsSelected() && activeRoll && activeRoll.id === roll.id ? 'font-semibold' : 'font-medium'" x-text="roll.roll_name"></span>
                 <span class="font-mono text-[11px] text-[#6B6A66] dark:text-[#969590] shrink-0" x-text="roll.total_files"></span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#6B6A66] dark:text-[#8E8D89] mt-0.5 font-mono">
@@ -239,14 +311,17 @@
                 <span class="text-[#B45309] dark:text-[#FBBF24]" x-text="roll.imported_count + 'i'"></span>
                 <span>·</span>
                 <span :class="roll.unimported_count > 0 ? 'text-[#B91C1C] dark:text-[#F87171]' : ''" x-text="roll.unimported_count + 'u'"></span>
+                <template x-if="(roll.unexported_count || 0) > 0 && roll.exported_count > 0">
+                  <span>· <span class="text-[#D95D24]" x-text="roll.unexported_count + ' unexp'"></span></span>
+                </template>
                 <template x-if="(roll.needs_edit_count || 0) > 0">
                   <span>· <span class="text-[#D95D24]" x-text="roll.needs_edit_count + 'ed'"></span></span>
                 </template>
               </div>
             </button>
           </template>
-          <div x-show="rolls.length === 0" class="py-6 text-xs text-[#6B6A66] dark:text-[#969590]">
-            No rolls match filter.
+          <div x-show="rolls.length === 0" class="py-4 px-2 text-xs text-[#6B6A66] dark:text-[#969590]">
+            No individual rolls match the current filter.
           </div>
         </div>
       </aside>
@@ -255,23 +330,42 @@
         <template x-if="activeRoll">
           <div>
             <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-              <h1 class="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]" x-text="activeRoll.roll_name"></h1>
+              <div class="flex items-center gap-2">
+                <h1 class="font-display text-sm font-semibold text-[#181816] dark:text-[#ECECE8]" x-text="activeRoll.roll_name"></h1>
+                <template x-if="isAllRollsSelected()">
+                  <span class="px-2 py-0.5 text-[10px] font-mono font-medium rounded bg-[#D95D24]/10 text-[#D95D24] dark:bg-[#D95D24]/20 border border-[#D95D24]/20">Global Contact Sheet</span>
+                </template>
+                <div x-show="selectedStatuses.filter(s => s !== 'all').length > 0" class="flex items-center gap-1 text-[11px] font-mono text-[#D95D24]">
+                  <span>(Filtered: <span x-text="selectedStatuses.filter(s => s !== 'all').join(' + ')"></span>)</span>
+                </div>
+              </div>
               <div class="flex flex-wrap items-center gap-2">
-                <button @click="setRollFlag('needs_edit', !(activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0))"
-                        :class="activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#D95D24]'"
-                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
-                  <span x-text="activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Marked Edit' : 'Roll Needs Edit'"></span>
+                <button @click="setRollFlag('needs_edit', !(isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.needs_edit)) : (activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0)))"
+                        :disabled="frames.length === 0"
+                        :class="(isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.needs_edit)) : (activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0)) ? 'bg-[#D95D24] text-white border-[#D95D24]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#D95D24]'"
+                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40">
+                  <span x-text="isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.needs_edit) ? 'Unmark Filtered Edit' : 'Mark All Filtered Needs Edit') : (activeRoll.needs_edit_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Marked Edit' : 'Roll Needs Edit')"></span>
                 </button>
-                <button @click="setRollFlag('user_checked', !(activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0))"
-                        :class="activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'bg-[#15803D] text-white border-[#15803D]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'"
-                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer">
-                  <span x-text="activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Checked' : 'Mark Roll Checked'"></span>
+                <button @click="setRollFlag('user_checked', !(isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.user_checked)) : (activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0)))"
+                        :disabled="frames.length === 0"
+                        :class="(isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.user_checked)) : (activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0)) ? 'bg-[#15803D] text-white border-[#15803D]' : 'bg-white dark:bg-[#161614] border-[#D8D8D4] dark:border-[#2C2C29] hover:border-[#15803D]'"
+                        class="px-2.5 py-1 text-[11px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40">
+                  <span x-text="isAllRollsSelected() ? (frames.length > 0 && frames.every(f => f.user_checked) ? 'Unmark Filtered Checked' : 'Mark All Filtered Checked') : (activeRoll.checked_count === activeRoll.total_files && activeRoll.total_files > 0 ? 'Roll Checked' : 'Mark Roll Checked')"></span>
                 </button>
-                <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono whitespace-nowrap" x-text="frames.length + ' frames'"></span>
+                <span class="text-[11px] text-[#6B6A66] dark:text-[#969590] font-mono whitespace-nowrap" x-text="frames.length + ' frames shown'"></span>
               </div>
             </div>
 
-            <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
+            <!-- Empty state when roll or filtered view has 0 matching frames -->
+            <div x-show="frames.length === 0" class="p-8 text-center border border-dashed border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg bg-white/50 dark:bg-[#161614]/50 space-y-2">
+              <div class="text-xs font-medium text-[#181816] dark:text-[#ECECE8]">No frames match active filters in <span x-text="activeRoll.roll_name"></span></div>
+              <p class="text-[11px] text-[#6B6A66] dark:text-[#969590]">Try clearing some filters or switching to All Rolls.</p>
+              <button @click="clearAllStatusFilters()" class="px-3 py-1 text-xs font-medium bg-[#181816] dark:bg-[#ECECE8] text-white dark:text-[#0D0D0C] rounded hover:opacity-90 cursor-pointer">
+                Reset Filters
+              </button>
+            </div>
+
+            <div x-show="frames.length > 0" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
               <template x-for="(frame, idx) in frames" :key="frame.id">
                 <div :class="frame.needs_edit ? 'border-[#D95D24]/60' : frame.user_checked ? 'border-[#15803D]/50 dark:border-[#4ADE80]/40' : 'border-[#E5E5E2] dark:border-[#242422] hover:border-[#181816] dark:hover:border-[#6B6A66]'"
                      class="group bg-white dark:bg-[#161614] border rounded overflow-hidden flex flex-col justify-between transition-colors">
@@ -282,7 +376,10 @@
                            @error="$el.style.display='none'; if ($el.nextElementSibling) $el.nextElementSibling.style.display='flex'" />
                       <div style="display:none" class="w-full h-full items-center justify-center text-[11px] font-mono text-[#969590]" x-text="frame.ext.toUpperCase()"></div>
                     </div>
-                    <div class="px-2.5 pt-2 pb-1">
+                    <div class="px-2.5 pt-2 pb-1 space-y-0.5">
+                      <template x-if="isAllRollsSelected()">
+                        <div class="font-mono text-[10px] text-[#D95D24] dark:text-[#FDBA74] truncate font-medium" x-text="frame.roll_name"></div>
+                      </template>
                       <div class="font-mono text-[11px] text-[#181816] dark:text-[#ECECE8] truncate" x-text="frame.filename"></div>
                     </div>
                   </button>
@@ -332,6 +429,15 @@
                 </div>
               </template>
             </div>
+          </div>
+        </template>
+
+        <template x-if="!activeRoll && (summary.raw_total_files || 0) > 0">
+          <div class="p-8 text-center border border-dashed border-[#D8D8D4] dark:border-[#2C2C29] rounded-lg bg-white/50 dark:bg-[#161614]/50 space-y-3">
+            <div class="text-xs font-medium text-[#181816] dark:text-[#ECECE8]">Select a roll or view All Rolls to inspect contact sheets.</div>
+            <button @click="selectAllRolls()" class="px-3.5 py-1.5 text-xs font-semibold bg-[#D95D24] text-white rounded hover:opacity-90 cursor-pointer">
+              Show All Rolls
+            </button>
           </div>
         </template>
 
@@ -1040,7 +1146,11 @@
     <template x-if="lightbox !== null && frames[lightbox]">
       <div class="max-w-5xl w-full bg-[#141413] text-white border border-[#2C2C2A] rounded-lg overflow-hidden">
         <div class="flex items-center justify-between px-4 py-2.5 border-b border-[#2C2C2A]">
-          <div class="font-mono text-xs truncate" x-text="frames[lightbox].rel_path"></div>
+          <div class="flex items-center gap-2 font-mono text-xs truncate">
+            <span class="text-[#D95D24] font-medium" x-text="frames[lightbox].roll_name"></span>
+            <span class="text-[#6B6A66]">/</span>
+            <span class="text-white truncate" x-text="frames[lightbox].filename"></span>
+          </div>
           <button @click="lightbox = null" class="text-[11px] px-2.5 py-1 border border-[#3F3F3C] rounded hover:bg-[#272725] cursor-pointer">Close</button>
         </div>
         <div class="bg-black flex items-center justify-center max-h-[74vh]">
@@ -1079,13 +1189,15 @@
   <script>
     function filmAuditor() {
       return {
-        summary: { total_rolls: 0, total_files: 0, raw_total_files: 0, rejected_count: 0, jpg_dup_count: 0, available_extensions: [], exported: 0, imported: 0, unimported: 0, checked_count: 0, needs_edit_count: 0, in_zip: 0, catalogs: [], uploaded_catalogs: [], offline_csv: [], csv_meta: null, thumb_size: 400, scan_config: { folder_keyword: 'FILM', path_anchor: 'BACKUPS/', extensions: ['.tif', '.tiff'], smart_match: true, skip_jpg_dups: true }, diagnostics: null, scan: { running: false, paused: false, phase: 'awaiting_csv', processed: 0, total: 0, percent: 0, current_file: '', last_error: null } },
+        summary: { total_rolls: 0, total_files: 0, raw_total_files: 0, rejected_count: 0, jpg_dup_count: 0, available_extensions: [], exported: 0, imported: 0, unimported: 0, unexported: 0, checked_count: 0, needs_edit_count: 0, in_zip: 0, catalogs: [], uploaded_catalogs: [], offline_csv: [], csv_meta: null, thumb_size: 400, scan_config: { folder_keyword: 'FILM', path_anchor: 'BACKUPS/', extensions: ['.tif', '.tiff'], smart_match: true, skip_jpg_dups: true }, diagnostics: null, scan: { running: false, paused: false, phase: 'awaiting_csv', processed: 0, total: 0, percent: 0, current_file: '', last_error: null } },
         scanConfig: { folder_keyword: 'FILM', path_anchor: 'BACKUPS/', extensions: ['.tif', '.tiff'], smart_match: true, skip_jpg_dups: true },
         configSavedNote: '',
         rolls: [],
         activeRoll: null,
         frames: [],
         statusFilter: 'all',
+        selectedStatuses: ['all'],
+        multiSelectFilters: false,
         flagFilter: 'exclude_rejected',
         extFilter: 'all',
         skipJpgDups: true,
@@ -1111,6 +1223,7 @@
         csvDragOver: false,
         filterTabs: [
           { id: 'all', label: 'All' },
+          { id: 'unexported', label: 'Unexported' },
           { id: 'unimported', label: 'Unimported' },
           { id: 'imported', label: 'Imported' },
           { id: 'exported', label: 'Exported' },
@@ -1220,39 +1333,122 @@
             this.skipJpgDups = this.scanConfig.skip_jpg_dups;
           }
         },
+        isStatusActive(id) {
+          if (id === 'all') {
+            return !this.selectedStatuses || this.selectedStatuses.length === 0 || this.selectedStatuses.includes('all');
+          }
+          return Array.isArray(this.selectedStatuses) && this.selectedStatuses.includes(id);
+        },
+        getStatusQueryParam() {
+          if (!this.selectedStatuses || this.selectedStatuses.length === 0) return 'all';
+          const active = this.selectedStatuses.filter(s => s !== 'all');
+          return active.length > 0 ? active.join(',') : 'all';
+        },
+        async toggleStatus(id, event) {
+          const isMulti = Boolean(this.multiSelectFilters || (event && (event.shiftKey || event.metaKey || event.ctrlKey)));
+          let list = Array.isArray(this.selectedStatuses) ? [...this.selectedStatuses] : ['all'];
+
+          if (id === 'all') {
+            list = ['all'];
+          } else if (isMulti) {
+            list = list.filter(s => s !== 'all');
+            if (list.includes(id)) {
+              list = list.filter(s => s !== id);
+              if (list.length === 0) list = ['all'];
+            } else {
+              list.push(id);
+            }
+          } else {
+            if (list.length === 1 && list[0] === id) {
+              list = ['all'];
+            } else {
+              list = [id];
+            }
+          }
+          this.selectedStatuses = list;
+          this.statusFilter = this.getStatusQueryParam();
+          await this.applyWorkspaceFilters();
+        },
+        async toggleUnexportedOnly() {
+          await this.toggleStatus('unexported', null);
+        },
+        async clearAllStatusFilters() {
+          this.selectedStatuses = ['all'];
+          this.statusFilter = 'all';
+          this.searchQuery = '';
+          if (this.flagFilter !== 'exclude_rejected' && this.flagFilter !== 'all') {
+            this.flagFilter = 'exclude_rejected';
+          }
+          this.extFilter = 'all';
+          this.hideChecked = false;
+          await this.applyWorkspaceFilters();
+        },
+        isAllRollsSelected() {
+          return Boolean(this.activeRoll && (this.activeRoll.id === 'all' || this.activeRoll.id === '0'));
+        },
+        async selectAllRolls() {
+          if ((this.summary.raw_total_files || 0) === 0 && this.rolls.length === 0) {
+            this.activeRoll = null;
+            this.frames = [];
+            return;
+          }
+          this.activeRoll = {
+            id: 'all',
+            roll_name: 'All Rolls',
+            total_files: this.summary.total_files || 0,
+            exported_count: this.summary.exported || 0,
+            imported_count: this.summary.imported || 0,
+            unimported_count: this.summary.unimported || 0,
+            unexported_count: this.summary.unexported || 0,
+            needs_edit_count: this.summary.needs_edit_count || 0,
+            checked_count: this.summary.checked_count || 0,
+          };
+          await this.fetchRollFrames('all');
+        },
+        async fetchRollFrames(rollId) {
+          const targetId = rollId || (this.activeRoll ? this.activeRoll.id : 'all');
+          const params = new URLSearchParams({
+            status: this.getStatusQueryParam(),
+            q: this.searchQuery,
+            hide_checked: this.hideChecked ? 'true' : 'false',
+            ...this.filterQueryParams(),
+          });
+          const res = await fetch(`/api/rolls/${targetId}/files?` + params.toString());
+          this.frames = await res.json();
+        },
+        async selectRoll(roll) {
+          if (!roll || roll.id === 'all' || roll.id === '0') {
+            await this.selectAllRolls();
+            return;
+          }
+          this.activeRoll = roll;
+          await this.fetchRollFrames(roll.id);
+        },
         async loadRolls() {
           const params = new URLSearchParams({
-            status: this.statusFilter,
+            status: this.getStatusQueryParam(),
             q: this.searchQuery,
             hide_checked: this.hideChecked ? 'true' : 'false',
             ...this.filterQueryParams(),
           });
           const res = await fetch('/api/rolls?' + params.toString());
           this.rolls = await res.json();
-          if (this.rolls.length > 0 && (!this.activeRoll || !this.rolls.some(r => r.id === this.activeRoll.id))) {
-            await this.selectRoll(this.rolls[0]);
-          } else if (this.activeRoll) {
+          if ((this.summary.raw_total_files || 0) === 0 && this.rolls.length === 0) {
+            this.activeRoll = null;
+            this.frames = [];
+            return;
+          }
+          if (!this.activeRoll || this.isAllRollsSelected()) {
+            await this.selectAllRolls();
+          } else {
             const match = this.rolls.find(r => r.id === this.activeRoll.id);
             if (match) {
-              await this.selectRoll(match);
+              this.activeRoll = match;
+              await this.fetchRollFrames(match.id);
             } else {
-              this.activeRoll = null;
-              this.frames = [];
+              await this.selectAllRolls();
             }
-          } else {
-            this.frames = [];
           }
-        },
-        async selectRoll(roll) {
-          this.activeRoll = roll;
-          const params = new URLSearchParams({
-            status: this.statusFilter,
-            q: this.searchQuery,
-            hide_checked: this.hideChecked ? 'true' : 'false',
-            ...this.filterQueryParams(),
-          });
-          const res = await fetch(`/api/rolls/${roll.id}/files?` + params.toString());
-          this.frames = await res.json();
         },
         async applyWorkspaceFilters() {
           await this.loadSummary();
@@ -1263,8 +1459,7 @@
           await this.applyWorkspaceFilters();
         },
         async setFilter(tabId) {
-          this.statusFilter = tabId;
-          await this.loadRolls();
+          await this.toggleStatus(tabId, null);
         },
         async toggleHideChecked() {
           this.hideChecked = !this.hideChecked;
@@ -1350,7 +1545,12 @@
           const payload = field === 'needs_edit'
             ? { needs_edit: val }
             : { user_checked: val };
-          const res = await fetch(`/api/rolls/${this.activeRoll.id}/flags`, {
+          if (this.isAllRollsSelected()) {
+            if (this.frames.length === 0) return;
+            payload.rel_paths = this.frames.map(f => f.rel_path);
+          }
+          const rollTarget = this.isAllRollsSelected() ? 'all' : this.activeRoll.id;
+          const res = await fetch(`/api/rolls/${rollTarget}/flags`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
